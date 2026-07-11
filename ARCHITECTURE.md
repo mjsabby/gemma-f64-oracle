@@ -205,7 +205,7 @@ Draft step (q_len = 1 always; position CONSTANT = last-prompt-position; greedy):
 Verification note: draft tokens are discrete argmax decisions; near-ties could diverge
 between implementations, so gates compare per-step logits and tokens jointly.
 
-## Vision path (spec; implementation in progress)
+## Vision path
 
 Oracle input contract (like token ids for text): the outputs of the HF processor —
 `input_ids` (with `<boi>`/`<image>×N/`<eoi>`), `mm_token_type_ids`, patchified
@@ -301,3 +301,102 @@ RMSNorm internals, RoPE tables, attention softmax. The oracle deliberately lifts
 it represents the model function at maximum precision. Equivalence to HF is proven with a
 3-site precision-only patch of the reference (see VERIFICATION.md), plus a measured gap to
 stock unpatched HF-f64.
+
+## Low-precision execution modes (`--dtype bf16|f16`)
+
+The oracle can execute the model with **bf16 or f16 storage semantics**: every
+tensor that a stock `from_pretrained(dtype=torch.bfloat16)` run materializes is
+rounded to the storage dtype at exactly those points, with **exact f64 arithmetic
+between them**. This defines a canonical, platform-independent low-precision model
+function — the referee target for GPU/accelerator implementations, which are
+bf16/f16-native. All semantics below were established from the installed
+transformers source plus direct measurement of torch 2.x CPU (`py/probe_bf16.py`).
+
+**Rounding.** `rnd(x)` = RNE(f64→f32) then RNE(f32→bf16/f16) — torch's own cast
+chain (0/990k mismatches vs `Tensor.to()`, including crafted double-rounding traps
+and f16 subnormals; `src/rounding.hpp`). Key measured property: for one arithmetic
+op (+,−,×,÷) on storage-dtype operands, torch's result equals `rnd(exact)` always —
+so "exact between materializations" reproduces stock bit-for-bit wherever stock
+performs one correctly-rounded op per materialization.
+
+**Universal rules.**
+- Weights: checkpoint bf16 bits used exactly in bf16 mode; rounded (the
+  from_pretrained cast) for f32-stored checkpoints and for f16 mode.
+- Python-scalar constants take their f32 opmath value `f64(f32(c))`; the op is
+  exact, then rounds (`per_layer_model_projection_scale`, `2**-0.5`, `H**-0.5`,
+  audio `q_scale`/`k_scale`, pooler `1/k²`, `√D`).
+- Buffer constants materialize at the buffer's storage dtype: `embed_scale =
+  rnd(f32(√H))` (HF's own comment at modeling_gemma4.py L1607 documents √3072
+  becoming 55.5), PLE scale `rnd(f32(√P))`, audio `inv_timescales[j] =
+  rnd(rnd32(exp(rnd32(j·f32(−ln1e4/(h/2−1))))))` (the meta-load path computes
+  buffer values under a restored f32 default dtype and casts on `copy_` — measured
+  0/8 mismatch), rope `inv_freq` stays f32 (explicit dtype in source).
+- Compute-dtype upcasts (RMSNorm/LayerNorm internals, softmax internals) are
+  canonicalized to f64, exactly as the pure-f64 oracle treats stock's f32 casts;
+  one rounding lands where `.type_as()`/`.to(dtype)` does.
+- f32-materialized regions round each op to f32 (`rnd32`): rope freq grids, the
+  MoE router probabilities/weights, the vision pooler→standardize region, the
+  audio attention block (q/k/v are `.float()`ed at L314-316).
+
+**Per-op map (text).** Scaled embed: `rnd(e·scale)`. Rope tables: inv_freq via
+f32 chain (`e=f32(2j)/f32(dim)`, pow core f64 → rnd32, f32 reciprocal, f32
+`/factor`), `freqs = rnd32(pos·inv)` (the f32 matmul is one exact-product rounding
+per element), `cos/sin = rnd(cos_f64(freq))`. Rope application is **three**
+materializations: `rnd(rnd(x·cos) + rnd(rot(x)·sin))`. Attention (eager): S =
+`rnd(q·k)` per element (exact dot), softmax f64 with P rounded at `.to(q.dtype)`,
+P·V rounded once, projections rounded by the Linear rule; `--attn flash` skips the
+S and P materializations (fused-kernel semantics), rounding only the attention
+output. Masking is range-based, exactly equivalent to the min-value mask adds
+(absorption is exact; exp underflows to 0 in f64). MLP: gate/up/down round as
+Linears; **gelu_pytorch_tanh is evaluated stepwise in f32** — torch's actual CPU
+kernel structure, measured: `i=0.044715f·x; i·=x; i·=x; i=x+i; i·=f32(√(2/π));
+t=f32(tanh_f64(i)); o=(0.5f·x)·(1+t)` — with a correctly rounded f32 tanh (stock's
+SLEEF tanh is within 1 ulp; the difference survives storage rounding only at
+boundary ties). silu/softplus/tanh: `rnd(f64 fn)` (measured == torch, 0/500k).
+GLU is one materialization `rnd(a·σ(b))`. Residual adds, `layer_scalar`, MoE
+combine, PLE block ops: one rounding each. Softcap: three ops
+(`rnd(/30)`, `rnd(tanh)`, `rnd(·30)`); HF returns logits in the storage dtype
+(no `.float()` upcast without labels).
+
+**MoE.** Router logits round as a Linear; the softmax output is an f32 tensor
+(probabilities rnd32); renormalization sum runs ascending (fixed order); `/sum`
+and `·per_expert_scale[idx]` round to f32; expert outputs round as Linears; the
+expert-output × f32-weight product promotes to f32 (rnd32), rounds to storage at
+`.to()`, and accumulates with one rounding per expert in ascending expert order
+(`index_add_`). **Top-k ties break to the lower expert index** — canonical.
+torch.topk's CPU tie order is an introselect artifact (measured: `[2,2,2,1]`
+k=2 → {1,2}, yet mixed inputs can pick the lowest tied index), not a spec, and
+exact ties are common on the storage grid; the instrumented reference uses a
+stable sort to match the oracle, and the deviation from stock's tie order is part
+of the measured stock floor. `torch.argmax` is first-index on ties (measured) and
+matches the oracle's greedy draft loop.
+
+**MTP.** Projections/centroids round as Linears; centroid top-k ties → lower
+index on storage-rounded logits; gathered dot products round per element;
+`mask_value = rnd(min(selected) − 1.0)` (the `torch.full` dtype cast).
+
+**Vision.** Tower: `2·(pv−0.5)` in f32 (two rnd32) then storage cast; posemb
+`rnd(x_emb+y_emb)` then `rnd(h+pos)`; 2D rope per the text chain over
+`spatial=head_dim/2` per axis; ClippableLinear clamps are exact comparisons on
+storage-valued bounds; pooler: one_hot/k² weights are f32 values, the pool matmul
+rounds to f32 once then to storage at L662, `.float()·√D`, standardize subtract
+and multiply round to f32, final storage cast at L2080. Unified (12B): pixels
+round to storage **before** LN1 (L826-827); LayerNorms round once at output;
+Dense+bias is one materialization; factorized posemb sum and `h+pos` round.
+
+**Audio.** SSCP: conv input casts to storage (L376), each conv output rounds once
+(exact accumulation), channel-LayerNorm rounds, ReLU exact. Rel-pos encoding:
+storage-dtype `inv_timescales` (chain above), `rnd(pos·inv)`, `rnd(sin/cos)`.
+Attention: q/k/v/relk round as Linears, then the f32 region: `rnd32(q·f32(qs))`,
+`rnd32(q·softplus_storage(per_dim_scale))`, `rnd32(k·f32(ks))`, matrix_ac and
+matrix_bd round to f32 separately, `+`, `/50`, `tanh`, `·50` round to f32,
+softmax f64 → rnd32, P·V → rnd32, storage cast before `post`. Clamps materialize
+(`rnd` of the exact f32 bound when clamped — ±1e10 is f32-exact but not bf16-
+representable). FFW `·0.5` and `+residual` are two materializations. GLU one.
+Depthwise conv rounds once. output_proj Wx+b rounds once. Unified (12B): raw
+frames round to storage at the embedder cast (L873-874).
+
+f16 mode shares every rule (torch f64→f16 casts are also via f32; subnormals and
+overflow-to-inf follow IEEE RNE, matching `Tensor.to`). Gemma's magnitudes fit
+f16 on the tested prompts (max |hidden| ≈ 106 on E2B vs 65504), but f16 overflow
+is faithfully reproduced if a checkpoint/prompt produces it.

@@ -69,6 +69,8 @@ namespace
                 "usage: gemma4-oracle --model <dir|org/repo> --ids <list|file> --out <dir>\n"
                 "                     [--revision main] [--dump-hidden] [--threads N] [--top K]\n"
                 "                     [--hf-f32-compat]  (replicate stock HF's three f32 sites)\n"
+                "                     [--dtype f64|bf16|f16]  (storage dtype; default f64)\n"
+                "                     [--attn eager|flash]    (dtype!=f64: S/P materialization)\n"
                 "  --model     snapshot directory, or repo id resolved via the local HF cache\n"
                 "  --ids       comma/space separated token ids, or a file containing them\n"
                 "  --out       output dir: logits.bin (f64 [T,V]) + meta.json (+ hidden_XX.bin)\n");
@@ -79,6 +81,7 @@ namespace
 int main(int argc, char **argv)
 {
     std::string model, ids_spec, out_dir, revision = "main", mtp_repo, mm_dir, audio_dir;
+    std::string dtype_s = "f64", attn_s = "eager";
     bool dump_hidden = false, hf_f32_compat = false;
     int threads = 0, topk = 5;
     int64_t n_draft = 8;
@@ -118,6 +121,10 @@ int main(int argc, char **argv)
             threads = atoi(next().c_str());
         else if (a == "--top")
             topk = atoi(next().c_str());
+        else if (a == "--dtype")
+            dtype_s = next();
+        else if (a == "--attn")
+            attn_s = next();
         else
         {
             fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -160,6 +167,11 @@ int main(int argc, char **argv)
         gemma4::ForwardOptions fopt;
         fopt.hooks = dump_hidden ? &hooks : nullptr;
         fopt.hf_f32_compat = hf_f32_compat;
+        fopt.dtype = prec::parse_dtype(dtype_s);
+        if (attn_s == "flash")
+            fopt.attn_flash = true;
+        else if (attn_s != "eager")
+            throw std::runtime_error("unknown --attn: " + attn_s + " (want eager|flash)");
         gemma4::MtpCapture cap;
         if (!mtp_repo.empty())
             fopt.mtp_capture = &cap;
@@ -193,7 +205,8 @@ int main(int argc, char **argv)
                     throw std::runtime_error("short read on mm inputs");
                 std::vector<double> s1;
                 int64_t n1 = 0;
-                gemma4::vision_forward(vcfg, vw, pixels, pos, P, s1, n1, hf_f32_compat);
+                gemma4::vision_forward(vcfg, vw, pixels, pos, P, s1, n1, hf_f32_compat,
+                                       fopt.dtype, fopt.attn_flash);
                 soft.insert(soft.end(), s1.begin(), s1.end());
                 fprintf(stderr, "image %zu: %lld patches -> %lld soft tokens\n", im,
                         (long long)P, (long long)n1);
@@ -229,7 +242,8 @@ int main(int argc, char **argv)
                 std::vector<double> feats(raw.begin(), raw.end());
                 std::vector<double> s1;
                 int64_t n1 = 0;
-                gemma4::audio_forward(acfg2, aw2, feats, F, mel, valid, s1, n1, hf_f32_compat);
+                gemma4::audio_forward(acfg2, aw2, feats, F, mel, valid, s1, n1, hf_f32_compat,
+                                      fopt.dtype);
                 audio_soft.insert(audio_soft.end(), s1.begin(), s1.end());
                 fprintf(stderr, "audio %zu: %lld frames (%lld valid) -> %lld soft tokens\n", ci,
                         (long long)F, (long long)valid, (long long)n1);
@@ -247,8 +261,8 @@ int main(int argc, char **argv)
             hf::ModelFiles amf(hf::resolve_model(mtp_repo, "main"));
             gemma4::AssistantConfig acfg = gemma4::parse_assistant_config(*amf.config);
             gemma4::AssistantWeights aw = gemma4::bind_assistant_weights(amf, acfg);
-            gemma4::MtpResult mtp =
-                gemma4::mtp_draft(cfg, w, acfg, aw, cap, ids.back(), n_draft, hf_f32_compat);
+            gemma4::MtpResult mtp = gemma4::mtp_draft(cfg, w, acfg, aw, cap, ids.back(), n_draft,
+                                                      hf_f32_compat, fopt.dtype, fopt.attn_flash);
             std::string mdir = out_dir + "/mtp";
             if (system(("mkdir -p '" + mdir + "'").c_str()) != 0)
                 throw std::runtime_error("cannot create " + mdir);
@@ -277,9 +291,13 @@ int main(int argc, char **argv)
         meta << "{\n \"kind\": \"cpp_oracle\",\n \"model\": \"" << snap << "\",\n \"ids\": [";
         for (size_t i = 0; i < ids.size(); ++i)
             meta << (i ? "," : "") << ids[i];
+        const char *mode = hf_f32_compat ? "hf_f32_compat"
+                           : fopt.dtype != prec::Dtype::F64
+                               ? (fopt.attn_flash ? "lp_flash" : "lp_eager")
+                               : "pure_f64";
         meta << "],\n \"T\": " << T << ",\n \"V\": " << V << ",\n \"pure\": "
-             << (hf_f32_compat ? "false" : "true") << ",\n \"mode\": \""
-             << (hf_f32_compat ? "hf_f32_compat" : "pure_f64")
+             << (hf_f32_compat ? "false" : "true") << ",\n \"dtype\": \""
+             << prec::dtype_name(fopt.dtype) << "\",\n \"mode\": \"" << mode
              << "\",\n \"n_hidden\": " << (dump_hidden ? hooks.count : 0) << "\n}\n";
         std::ofstream(out_dir + "/meta.json") << meta.str();
 

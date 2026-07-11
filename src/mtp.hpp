@@ -74,17 +74,22 @@ namespace gemma4
 
     // Gemma4AssistantMaskedEmbedder.forward (L42-87): top-k centroids -> true
     // logits only for their token clusters, min(selected)-1 everywhere else.
+    // dt != F64: centroid logits and the gathered dot products materialize at the
+    // storage dtype (top-k ties therefore break on storage-rounded values), and the
+    // fill value min-1.0 is rounded by torch.full's dtype cast.
     inline void masked_embedding(const AssistantConfig &ac, const AssistantWeights &aw,
-                                 const double *h, double *out)
+                                 const double *h, double *out,
+                                 prec::Dtype dt = prec::Dtype::F64)
     {
         const int64_t H = ac.text.hidden_size, V = ac.text.vocab_size;
         const int64_t NC = ac.num_centroids, K = ac.centroid_top_k, PC = V / NC;
         std::vector<double> cl(static_cast<size_t>(NC));
-        gemm(*aw.centroids, h, cl.data(), 1, H, NC);
+        gemm(*aw.centroids, h, cl.data(), 1, H, NC, dt);
         std::vector<int64_t> sel(static_cast<size_t>(K));
         std::vector<char> taken(static_cast<size_t>(NC), 0);
         for (int64_t k = 0; k < K; ++k)
-        { // ties -> lower index, like torch.topk on CPU
+        { // canonical ties -> lower index (torch.topk's CPU tie order is an
+          // introselect artifact, not a spec; the instrumented reference matches this)
             int64_t best = -1;
             double bv = -HUGE_VAL;
             for (int64_t c = 0; c < NC; ++c)
@@ -109,7 +114,7 @@ namespace gemma4
                 const int64_t id = st::i64_at(*aw.token_ordering, sel[size_t(k)] * PC + j);
                 if (id < 0 || id >= V)
                     throw std::runtime_error("token_ordering entry out of range");
-                st::to_f64(emb, id * H, H, erow.data());
+                load_vec(emb, id * H, H, erow.data(), dt);
                 double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
                 int64_t i = 0;
                 for (; i + 4 <= H; i += 4)
@@ -122,12 +127,13 @@ namespace gemma4
                 double tail = 0;
                 for (; i < H; ++i)
                     tail += h[i] * erow[size_t(i)];
-                const double v = ((a0 + a1) + (a2 + a3)) + tail;
+                const double v = prec::round_act(dt, ((a0 + a1) + (a2 + a3)) + tail);
                 ids.push_back(id);
                 lg.push_back(v);
                 mn = std::min(mn, v);
             }
-        const double fill = mn - 1.0;
+        // mask_value = min(selected).item() - 1.0 in f64, cast by torch.full
+        const double fill = prec::round_act(dt, mn - 1.0);
         for (int64_t v = 0; v < V; ++v)
             out[v] = fill;
         for (size_t i = 0; i < ids.size(); ++i)
@@ -139,14 +145,18 @@ namespace gemma4
                                const MtpCapture &cap,
                                const std::map<std::string, RopeTable> &rope, int64_t pos,
                                const double *concat_in, double *logits_out,
-                               double *hidden_next, bool compat)
+                               double *hidden_next, bool compat,
+                               prec::Dtype dt = prec::Dtype::F64, bool attn_flash = false)
     {
         const Config &c = ac.text;
+        const bool lp = dt != prec::Dtype::F64;
+        auto rnd = [dt](double x)
+        { return prec::round_act(dt, x); };
         const int64_t H = c.hidden_size, nq = c.num_attention_heads, Hb = ac.backbone_hidden;
         const int64_t S = cap.kv_len, V = c.vocab_size, L = c.num_hidden_layers;
 
         std::vector<double> h(static_cast<size_t>(H));
-        gemm(*aw.pre_proj, concat_in, h.data(), 1, 2 * Hb, H);
+        gemm(*aw.pre_proj, concat_in, h.data(), 1, 2 * Hb, H, dt);
 
         std::vector<double> lnw(static_cast<size_t>(H)), xn(static_cast<size_t>(H));
         std::vector<double> q, o, attn(static_cast<size_t>(H)), qnw, scores(static_cast<size_t>(S));
@@ -170,15 +180,15 @@ namespace gemma4
             const double *K = kv.first.data();
             const double *Vv = kv.second.data();
 
-            st::to_f64(*lw.input_ln, 0, H, lnw.data());
-            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), 1, H, compat);
+            load_vec(*lw.input_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), 1, H, compat, dt);
             q.resize(size_t(nq * D));
-            gemm(*lw.q_proj, xn.data(), q.data(), 1, H, nq * D);
+            gemm(*lw.q_proj, xn.data(), q.data(), 1, H, nq * D, dt);
             qnw.resize(size_t(D));
-            st::to_f64(*lw.q_norm, 0, D, qnw.data());
-            rmsnorm_rows(q.data(), qnw.data(), c.rms_norm_eps, q.data(), nq, D, compat);
+            load_vec(*lw.q_norm, 0, D, qnw.data(), dt);
+            rmsnorm_rows(q.data(), qnw.data(), c.rms_norm_eps, q.data(), nq, D, compat, dt);
             for (int64_t hh = 0; hh < nq; ++hh)
-                apply_rope(&q[size_t(hh * D)], rt, pos, D);
+                apply_rope(&q[size_t(hh * D)], rt, pos, D, dt);
 
             o.assign(size_t(nq * D), 0.0);
             for (int64_t hh = 0; hh < nq; ++hh)
@@ -199,6 +209,8 @@ namespace gemma4
                         a3 += qh[d + 3] * k[d + 3];
                     }
                     double sc = (a0 + a1) + (a2 + a3);
+                    if (lp && !attn_flash)
+                        sc = prec::round_act(dt, sc);
                     scores[size_t(tk)] = sc;
                     mx = std::max(mx, sc);
                 }
@@ -225,8 +237,12 @@ namespace gemma4
                         scores[size_t(tk)] = fmath::exp(scores[size_t(tk)] - mx);
                         sum += scores[size_t(tk)];
                     }
-                    for (int64_t tk = lo; tk < S; ++tk)
-                        scores[size_t(tk)] = scores[size_t(tk)] / sum;
+                    if (lp && !attn_flash)
+                        for (int64_t tk = lo; tk < S; ++tk)
+                            scores[size_t(tk)] = prec::round_act(dt, scores[size_t(tk)] / sum);
+                    else
+                        for (int64_t tk = lo; tk < S; ++tk)
+                            scores[size_t(tk)] = scores[size_t(tk)] / sum;
                 }
                 double *oh = &o[size_t(hh * D)];
                 for (int64_t tk = lo; tk < S; ++tk)
@@ -236,45 +252,58 @@ namespace gemma4
                     for (int64_t d = 0; d < D; ++d)
                         oh[d] += p * v[d];
                 }
+                if (lp)
+                    for (int64_t d = 0; d < D; ++d)
+                        oh[d] = prec::round_act(dt, oh[d]);
             }
-            gemm(*lw.o_proj, o.data(), attn.data(), 1, nq * D, H);
-            st::to_f64(*lw.post_attn_ln, 0, H, lnw.data());
-            rmsnorm_rows(attn.data(), lnw.data(), c.rms_norm_eps, attn.data(), 1, H, compat);
+            gemm(*lw.o_proj, o.data(), attn.data(), 1, nq * D, H, dt);
+            load_vec(*lw.post_attn_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(attn.data(), lnw.data(), c.rms_norm_eps, attn.data(), 1, H, compat, dt);
             for (int64_t j = 0; j < H; ++j)
-                h[size_t(j)] = h[size_t(j)] + attn[size_t(j)];
+                h[size_t(j)] = rnd(h[size_t(j)] + attn[size_t(j)]);
 
-            st::to_f64(*lw.pre_ffw_ln, 0, H, lnw.data());
-            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), 1, H, compat);
+            load_vec(*lw.pre_ffw_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), 1, H, compat, dt);
             G.resize(size_t(I));
             U.resize(size_t(I));
-            gemm(*lw.gate, xn.data(), G.data(), 1, H, I);
-            gemm(*lw.up, xn.data(), U.data(), 1, H, I);
+            gemm(*lw.gate, xn.data(), G.data(), 1, H, I, dt);
+            gemm(*lw.up, xn.data(), U.data(), 1, H, I, dt);
             for (int64_t j = 0; j < I; ++j)
-                G[size_t(j)] = gelu_tanh(G[size_t(j)]) * U[size_t(j)];
-            gemm(*lw.down, G.data(), m.data(), 1, I, H);
-            st::to_f64(*lw.post_ffw_ln, 0, H, lnw.data());
-            rmsnorm_rows(m.data(), lnw.data(), c.rms_norm_eps, m.data(), 1, H, compat);
+            {
+                if (lp)
+                {
+                    const double a = prec::round_act(
+                        dt, prec::gelu_tanh_f32chain(G[size_t(j)], [](double v)
+                                                     { return fmath::tanh(v); }));
+                    G[size_t(j)] = prec::round_act(dt, a * U[size_t(j)]);
+                }
+                else
+                    G[size_t(j)] = gelu_tanh(G[size_t(j)]) * U[size_t(j)];
+            }
+            gemm(*lw.down, G.data(), m.data(), 1, I, H, dt);
+            load_vec(*lw.post_ffw_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(m.data(), lnw.data(), c.rms_norm_eps, m.data(), 1, H, compat, dt);
             for (int64_t j = 0; j < H; ++j)
-                h[size_t(j)] = h[size_t(j)] + m[size_t(j)];
+                h[size_t(j)] = rnd(h[size_t(j)] + m[size_t(j)]);
 
             double ls;
-            st::to_f64(*lw.layer_scalar, 0, 1, &ls);
+            load_vec(*lw.layer_scalar, 0, 1, &ls, dt);
             for (int64_t j = 0; j < H; ++j)
-                h[size_t(j)] *= ls;
+                h[size_t(j)] = rnd(h[size_t(j)] * ls);
         }
 
         std::vector<double> fnw(static_cast<size_t>(H));
-        st::to_f64(*aw.text.final_norm, 0, H, fnw.data());
-        rmsnorm_rows(h.data(), fnw.data(), c.rms_norm_eps, h.data(), 1, H, compat);
+        load_vec(*aw.text.final_norm, 0, H, fnw.data(), dt);
+        rmsnorm_rows(h.data(), fnw.data(), c.rms_norm_eps, h.data(), 1, H, compat, dt);
 
-        gemm(*aw.post_proj, h.data(), hidden_next, 1, H, Hb);
+        gemm(*aw.post_proj, h.data(), hidden_next, 1, H, Hb, dt);
 
         // Gemma4AssistantForCausalLM applies NO final softcap (L192-195)
         if (ac.use_ordered_embeddings)
-            masked_embedding(ac, aw, h.data(), logits_out);
+            masked_embedding(ac, aw, h.data(), logits_out, dt);
         else
             gemm(aw.text.lm_head ? *aw.text.lm_head : *aw.text.embed, h.data(), logits_out, 1, H,
-                 V);
+                 V, dt);
     }
 
     struct MtpResult
@@ -286,7 +315,8 @@ namespace gemma4
     // The candidate-generator loop (candidate_generator.py ~L1378-1420), greedy.
     inline MtpResult mtp_draft(const Config &bc, const Weights &bw, const AssistantConfig &ac,
                                AssistantWeights &aw, const MtpCapture &cap, int64_t last_token,
-                               int64_t n_draft, bool compat)
+                               int64_t n_draft, bool compat,
+                               prec::Dtype dt = prec::Dtype::F64, bool attn_flash = false)
     {
         const int64_t Hb = ac.backbone_hidden, V = ac.text.vocab_size;
         if (bc.hidden_size != Hb)
@@ -298,9 +328,10 @@ namespace gemma4
         std::map<std::string, RopeTable> rope;
         for (const auto &lt : ac.text.layer_types)
             if (!rope.count(lt))
-                rope[lt] = build_rope_table(ac.text, lt, pos + 1, compat);
+                rope[lt] = build_rope_table(ac.text, lt, pos + 1, compat, dt);
 
-        const double bscale = std::sqrt(double(bc.hidden_size));
+        // the backbone's scaled-embedding buffer (storage-dtype value)
+        const double bscale = prec::round_act(dt, std::sqrt(double(bc.hidden_size)));
         std::vector<double> concat(static_cast<size_t>(2 * Hb));
         std::vector<double> hidden(cap.final_hidden_last), hnext(static_cast<size_t>(Hb));
         std::vector<double> logits(static_cast<size_t>(V));
@@ -310,13 +341,13 @@ namespace gemma4
         for (int64_t step = 0; step < n_draft; ++step)
         {
             // inputs_embeds = cat([scaled backbone embedding of last token, hidden])
-            st::to_f64(*bw.embed, tok * Hb, Hb, concat.data());
+            load_vec(*bw.embed, tok * Hb, Hb, concat.data(), dt);
             for (int64_t j = 0; j < Hb; ++j)
-                concat[size_t(j)] *= bscale;
+                concat[size_t(j)] = prec::round_act(dt, concat[size_t(j)] * bscale);
             std::copy(hidden.begin(), hidden.end(), concat.begin() + Hb);
 
             assistant_step(ac, aw, cap, rope, pos, concat.data(), logits.data(), hnext.data(),
-                           compat);
+                           compat, dt, attn_flash);
 
             int64_t best = 0; // torch.argmax: first index on ties
             for (int64_t v = 1; v < V; ++v)

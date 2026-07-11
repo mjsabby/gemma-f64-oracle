@@ -17,6 +17,7 @@
 
 #include "fmath.hpp"
 #include "hf.hpp"
+#include "rounding.hpp"
 #include "safetensors.hpp"
 
 #ifdef _OPENMP
@@ -419,8 +420,16 @@ namespace gemma4
     // Y[t,o] = sum_i W[o,i] * X[t,i].  W is a checkpoint tensor [out,in] (bf16/f32),
     // converted to f64 row by row. Parallel over output rows only; the reduction per
     // output element is sequential with a fixed 4-accumulator pattern → deterministic.
+    //
+    // dt != F64: weights are rounded to the storage dtype after conversion (identity
+    // for bf16-stored tensors in bf16 mode; the from_pretrained load cast otherwise)
+    // and each output element is rounded once after the exact-f64 accumulation —
+    // nn.Linear semantics with an ideal (exact) accumulator. round_out=false skips
+    // the output rounding (for biased linears, where bias joins before the single
+    // materialization).
     inline void gemm_slice(const st::Tensor &W, int64_t base, const double *X, double *Y,
-                           int64_t T, int64_t in, int64_t out)
+                           int64_t T, int64_t in, int64_t out,
+                           prec::Dtype dt = prec::Dtype::F64, bool round_out = true)
     {
 #pragma omp parallel
         {
@@ -429,6 +438,9 @@ namespace gemma4
             for (int64_t o = 0; o < out; ++o)
             {
                 st::to_f64(W, base + o * in, in, wrow.data());
+                if (dt != prec::Dtype::F64)
+                    for (int64_t i = 0; i < in; ++i)
+                        wrow[size_t(i)] = prec::round_act(dt, wrow[size_t(i)]);
                 for (int64_t t = 0; t < T; ++t)
                 {
                     const double *x = X + t * in;
@@ -444,17 +456,28 @@ namespace gemma4
                     double tail = 0;
                     for (; i < in; ++i)
                         tail += wrow[size_t(i)] * x[i];
-                    Y[t * out + o] = ((a0 + a1) + (a2 + a3)) + tail;
+                    const double acc = ((a0 + a1) + (a2 + a3)) + tail;
+                    Y[t * out + o] = round_out ? prec::round_act(dt, acc) : acc;
                 }
             }
         }
     }
 
     inline void gemm(const st::Tensor &W, const double *X, double *Y, int64_t T, int64_t in,
-                     int64_t out)
+                     int64_t out, prec::Dtype dt = prec::Dtype::F64, bool round_out = true)
     {
         check_shape(const_cast<st::Tensor &>(W), {out, in});
-        gemm_slice(W, 0, X, Y, T, in, out);
+        gemm_slice(W, 0, X, Y, T, in, out, dt, round_out);
+    }
+
+    // load a small checkpoint vector as f64, rounded to the storage dtype
+    inline void load_vec(const st::Tensor &t, int64_t base, int64_t n, double *dst,
+                         prec::Dtype dt)
+    {
+        st::to_f64(t, base, n, dst);
+        if (dt != prec::Dtype::F64)
+            for (int64_t i = 0; i < n; ++i)
+                dst[i] = prec::round_act(dt, dst[i]);
     }
 
     // Gemma4RMSNorm (L197-215): y = x * (mean(x^2) + eps)^(-1/2) [* w]; weight applied
@@ -462,9 +485,12 @@ namespace gemma4
     // from ours), so the rsqrt here is two IEEE-exact hardware ops — no math library.
     // f32_compat replicates stock HF's `.float()` round-trip: square/mean/rsqrt/scale in
     // f32, result upcast — matching HF's cast placement; f32 sum order is ours (fixed).
+    // dt != F64: internals stay exact f64 (stock's f32 upcast canonicalized upward, as
+    // with softmax) and the output is rounded once at `.type_as(x)`.
     // Row-parallel; in-place safe (Y may alias X).
     inline void rmsnorm_rows(const double *X, const double *w, double eps, double *Y, int64_t rows,
-                             int64_t dim, bool f32_compat = false)
+                             int64_t dim, bool f32_compat = false,
+                             prec::Dtype dt = prec::Dtype::F64)
     {
 #pragma omp parallel for schedule(static)
         for (int64_t r = 0; r < rows; ++r)
@@ -516,10 +542,10 @@ namespace gemma4
             double r5 = 1.0 / std::sqrt(ms);
             if (w)
                 for (i = 0; i < dim; ++i)
-                    y[i] = (x[i] * r5) * w[i];
+                    y[i] = prec::round_act(dt, (x[i] * r5) * w[i]);
             else
                 for (i = 0; i < dim; ++i)
-                    y[i] = x[i] * r5;
+                    y[i] = prec::round_act(dt, x[i] * r5);
         }
     }
 
@@ -546,38 +572,68 @@ namespace gemma4
     // position product, f32 trig — each via correctly-rounded f64→f32, matching torch
     // within ~1 ulp of f32). Angles are bounded by max_position_embeddings, far inside
     // fmath's reduction range (2^20·π/2).
+    //
+    // dt != F64 replicates the stock materialization chain: inv_freq is an f32 buffer
+    // (f32 division/power steps as torch performs them), freqs = rnd32(pos · inv_freq)
+    // (the f32 matmul is one exact-product rounding per element), and cos/sin round to
+    // the storage dtype at the `.to(x.dtype)` cast — trig itself is exact f64 (stock's
+    // f32 SLEEF trig lands within 1 ulp of it; differences survive the storage rounding
+    // only at boundary-tie rate).
     inline RopeTable build_rope_table(const Config &c, const std::string &layer_type, int64_t T,
-                                      bool f32_compat = false)
+                                      bool f32_compat = false, prec::Dtype dt = prec::Dtype::F64)
     {
         const RopeParams &p = c.rope.at(layer_type);
         RopeTable rt;
-        std::vector<double> inv_freq;
+        int64_t dim;
+        int64_t rope_angles;
         if (p.rope_type == "default")
         {
-            int64_t dim = c.head_dim ? c.head_dim : c.hidden_size / c.num_attention_heads;
-            rt.dim = dim;
-            for (int64_t j = 0; j < dim / 2; ++j)
-                inv_freq.push_back(1.0 / fmath::pow(p.theta, double(2 * j) / double(dim)));
+            dim = c.head_dim ? c.head_dim : c.hidden_size / c.num_attention_heads;
+            rope_angles = dim / 2;
         }
         else
         { // proportional
-            int64_t dim;
             if (layer_type == "full_attention" && c.global_head_dim) // head_dim_key="global_head_dim"
                 dim = c.global_head_dim;
             else
                 dim = c.head_dim ? c.head_dim : c.hidden_size / c.num_attention_heads;
-            rt.dim = dim;
-            int64_t rope_angles = int64_t(std::floor(p.partial_rotary_factor * double(dim) / 2.0));
-            for (int64_t j = 0; j < rope_angles; ++j)
-                inv_freq.push_back(1.0 / fmath::pow(p.theta, double(2 * j) / double(dim)));
-            for (int64_t j = rope_angles; j < dim / 2; ++j)
-                inv_freq.push_back(0.0);
-            for (auto &f : inv_freq)
-                f /= p.factor;
+            rope_angles = int64_t(std::floor(p.partial_rotary_factor * double(dim) / 2.0));
         }
-        int64_t half = rt.dim / 2;
+        rt.dim = dim;
+        const int64_t half = dim / 2;
         rt.cos.resize(size_t(T * half));
         rt.sin.resize(size_t(T * half));
+
+        if (dt != prec::Dtype::F64)
+        {
+            // stock f32 buffer chain: exponent = f32(2j)/f32(dim); power and reciprocal
+            // are single f32-rounded ops (exact core via fmath); /factor is an f32 div
+            std::vector<float> inv32(static_cast<size_t>(half), 0.0f);
+            for (int64_t j = 0; j < rope_angles; ++j)
+            {
+                float e = float(2 * j) / float(dim);
+                float pw = float(fmath::pow(double(float(p.theta)), double(e)));
+                inv32[size_t(j)] = 1.0f / pw;
+            }
+            if (p.rope_type != "default")
+                for (auto &f : inv32)
+                    f = f / float(p.factor);
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t j = 0; j < half; ++j)
+                {
+                    float ang = float(t) * inv32[size_t(j)];
+                    rt.cos[size_t(t * half + j)] = prec::round_act(dt, fmath::cos(double(ang)));
+                    rt.sin[size_t(t * half + j)] = prec::round_act(dt, fmath::sin(double(ang)));
+                }
+            return rt;
+        }
+
+        std::vector<double> inv_freq(static_cast<size_t>(half), 0.0);
+        for (int64_t j = 0; j < rope_angles; ++j)
+            inv_freq[size_t(j)] = 1.0 / fmath::pow(p.theta, double(2 * j) / double(dim));
+        if (p.rope_type != "default")
+            for (auto &f : inv_freq)
+                f /= p.factor;
         if (f32_compat)
         {
             std::vector<float> inv32(static_cast<size_t>(half));
@@ -602,12 +658,27 @@ namespace gemma4
         return rt;
     }
 
-    // x' = x*cos + rotate_half(x)*sin over one head vector (L786-812)
-    inline void apply_rope(double *x, const RopeTable &rt, int64_t t, int64_t dim)
+    // x' = x*cos + rotate_half(x)*sin over one head vector (L786-812).
+    // dt != F64: torch materializes (x*cos), (rotate_half(x)*sin), and their sum as
+    // three separate tensor ops — three roundings per element.
+    inline void apply_rope(double *x, const RopeTable &rt, int64_t t, int64_t dim,
+                           prec::Dtype dt = prec::Dtype::F64)
     {
         int64_t half = dim / 2;
         const double *c = &rt.cos[size_t(t * half)];
         const double *s = &rt.sin[size_t(t * half)];
+        if (dt != prec::Dtype::F64)
+        {
+            for (int64_t j = 0; j < half; ++j)
+            {
+                double lo = x[j], hi = x[j + half];
+                x[j] = prec::round_act(dt, prec::round_act(dt, lo * c[j]) +
+                                               prec::round_act(dt, -hi * s[j]));
+                x[j + half] = prec::round_act(dt, prec::round_act(dt, hi * c[j]) +
+                                                      prec::round_act(dt, lo * s[j]));
+            }
+            return;
+        }
         for (int64_t j = 0; j < half; ++j)
         {
             double lo = x[j], hi = x[j + half];
@@ -622,24 +693,39 @@ namespace gemma4
     // Out [T,H]. Pure mode routes in f64; compat replicates stock HF's f32 router
     // softmax (4th f32 site). Per-token accumulation over experts is in ascending
     // expert order, matching HF's expert loop + index_add_.
+    //
+    // dt != F64: router logits materialize at storage dtype; the router softmax output
+    // is an f32 tensor in stock (probabilities, top-k, renormalization, per-expert
+    // scale all live in f32 — rnd32 at each op); the expert-output × weight product is
+    // an f32 tensor (dtype promotion), rounded to storage at `.to()` and accumulated
+    // one rounding per expert (index_add_).
     inline void moe_forward(const Config &c, const LayerWeights &lw, const double *Hin, int64_t T,
-                            double *Out, bool compat)
+                            double *Out, bool compat, prec::Dtype dt = prec::Dtype::F64)
     {
         const int64_t H = c.hidden_size, E = c.num_experts, K = c.top_k_experts;
         const int64_t Im = c.moe_intermediate_size;
+        const bool lp = dt != prec::Dtype::F64;
 
         // router: rs = (RMSNorm_noweight(h) * scale) * H^-0.5; scores = rs @ W^T
         std::vector<double> rn(size_t(T * H)), scores(size_t(T * E)), rscale(static_cast<size_t>(H));
-        rmsnorm_rows(Hin, nullptr, c.rms_norm_eps, rn.data(), T, H, compat);
-        st::to_f64(*lw.router_scale, 0, H, rscale.data());
-        const double root = 1.0 / std::sqrt(double(H)); // scalar_root_size = H**-0.5
+        rmsnorm_rows(Hin, nullptr, c.rms_norm_eps, rn.data(), T, H, compat, dt);
+        load_vec(*lw.router_scale, 0, H, rscale.data(), dt);
+        const double root =
+            lp ? prec::round_f32(1.0 / std::sqrt(double(H))) // scalar in f32 opmath
+               : 1.0 / std::sqrt(double(H));                 // scalar_root_size = H**-0.5
 #pragma omp parallel for schedule(static)
         for (int64_t j = 0; j < T * H; ++j)
-            rn[size_t(j)] = (rn[size_t(j)] * rscale[size_t(j % H)]) * root;
-        gemm(*lw.router_proj, rn.data(), scores.data(), T, H, E);
+        {
+            if (lp)
+                rn[size_t(j)] = prec::round_act(
+                    dt, prec::round_act(dt, rn[size_t(j)] * rscale[size_t(j % H)]) * root);
+            else
+                rn[size_t(j)] = (rn[size_t(j)] * rscale[size_t(j % H)]) * root;
+        }
+        gemm(*lw.router_proj, rn.data(), scores.data(), T, H, E, dt);
 
         std::vector<double> pes(static_cast<size_t>(E));
-        st::to_f64(*lw.per_expert_scale, 0, E, pes.data());
+        load_vec(*lw.per_expert_scale, 0, E, pes.data(), dt);
 
         // per-token: softmax -> top-k (ties -> lower index) -> renormalize -> per-expert scale
         std::vector<int64_t> sel_idx(size_t(T * K));
@@ -675,7 +761,8 @@ namespace gemma4
                     sum += s[e];
                 }
                 for (int64_t e = 0; e < E; ++e)
-                    s[e] = s[e] / sum;
+                    s[e] = lp ? prec::round_f32(s[e] / sum) // stock softmax output is f32
+                              : s[e] / sum;
             }
             // top-k by probability, lower index on exact ties
             for (int64_t k = 0; k < K; ++k)
@@ -706,6 +793,16 @@ namespace gemma4
                     sel_w[size_t(t * K + k)] =
                         double(float(sel_w[size_t(t * K + k)]) / ws) * pes[size_t(sel_idx[size_t(t * K + k)])];
             }
+            else if (lp)
+            { // f32 tensor throughout: /= sum and * per_expert_scale round per op
+                double ws = 0;
+                for (int64_t k = 0; k < K; ++k)
+                    ws += sel_w[size_t(t * K + k)];
+                for (int64_t k = 0; k < K; ++k)
+                    sel_w[size_t(t * K + k)] = prec::round_f32(
+                        prec::round_f32(sel_w[size_t(t * K + k)] / ws) *
+                        pes[size_t(sel_idx[size_t(t * K + k)])]);
+            }
             else
             {
                 double ws = 0;
@@ -719,8 +816,8 @@ namespace gemma4
 
         // experts input: pre_feedforward_layernorm_2(residual)
         std::vector<double> xin(size_t(T * H)), lnw2(static_cast<size_t>(H));
-        st::to_f64(*lw.pre_ffw_ln_2, 0, H, lnw2.data());
-        rmsnorm_rows(Hin, lnw2.data(), c.rms_norm_eps, xin.data(), T, H, compat);
+        load_vec(*lw.pre_ffw_ln_2, 0, H, lnw2.data(), dt);
+        rmsnorm_rows(Hin, lnw2.data(), c.rms_norm_eps, xin.data(), T, H, compat, dt);
 
         for (int64_t j = 0; j < T * H; ++j)
             Out[size_t(j)] = 0.0;
@@ -744,24 +841,41 @@ namespace gemma4
             for (int64_t r = 0; r < n; ++r)
                 std::memcpy(&Xe[size_t(r * H)], &xin[size_t(toks[size_t(r)].first * H)], size_t(H) * 8);
             // gate_up: [2*Im, H] slice of [E, 2*Im, H]; first Im rows = gate (chunk dim=-1)
-            gemm_slice(*lw.experts_gate_up, e * 2 * Im * H, Xe.data(), A.data(), n, H, 2 * Im);
+            gemm_slice(*lw.experts_gate_up, e * 2 * Im * H, Xe.data(), A.data(), n, H, 2 * Im, dt);
 #pragma omp parallel for schedule(static) collapse(2)
             for (int64_t r = 0; r < n; ++r)
                 for (int64_t i = 0; i < Im; ++i)
-                    A[size_t(r * 2 * Im + i)] =
-                        gelu_tanh(A[size_t(r * 2 * Im + i)]) * A[size_t(r * 2 * Im + Im + i)];
+                {
+                    if (lp)
+                    {
+                        const double a = prec::round_act(
+                            dt, prec::gelu_tanh_f32chain(A[size_t(r * 2 * Im + i)],
+                                                         [](double v)
+                                                         { return fmath::tanh(v); }));
+                        A[size_t(r * 2 * Im + i)] =
+                            prec::round_act(dt, a * A[size_t(r * 2 * Im + Im + i)]);
+                    }
+                    else
+                        A[size_t(r * 2 * Im + i)] =
+                            gelu_tanh(A[size_t(r * 2 * Im + i)]) * A[size_t(r * 2 * Im + Im + i)];
+                }
             // compact activations to [n, Im] stride for the down gemm
             for (int64_t r = 1; r < n; ++r)
                 std::memmove(&A[size_t(r * Im)], &A[size_t(r * 2 * Im)], size_t(Im) * 8);
-            gemm_slice(*lw.experts_down, e * H * Im, A.data(), Dn.data(), n, Im, H);
+            gemm_slice(*lw.experts_down, e * H * Im, A.data(), Dn.data(), n, Im, H, dt);
 #pragma omp parallel for schedule(static)
             for (int64_t r = 0; r < n; ++r)
             {
                 const double wgt = toks[size_t(r)].second;
                 double *out_row = Out + toks[size_t(r)].first * H;
                 const double *d = &Dn[size_t(r * H)];
-                for (int64_t j = 0; j < H; ++j)
-                    out_row[j] += wgt * d[j];
+                if (lp)
+                    for (int64_t j = 0; j < H; ++j)
+                        out_row[j] = prec::round_act(
+                            dt, out_row[j] + prec::round_act(dt, prec::round_f32(wgt * d[j])));
+                else
+                    for (int64_t j = 0; j < H; ++j)
+                        out_row[j] += wgt * d[j];
             }
         }
     }
@@ -795,6 +909,16 @@ namespace gemma4
         // tables, attention softmax) instead of pure f64. Matches stock HF-f64 within
         // f32 library/reduction noise; everything else stays f64. Default: pure f64.
         bool hf_f32_compat = false;
+        // Storage dtype of the executed model. F64 = the pure oracle. BF16/F16
+        // replicate a bf16/f16 execution: weights and every tensor HF materializes
+        // are rounded to the storage dtype at exactly those points, with exact f64
+        // arithmetic in between (upcast compute regions — norm/softmax internals —
+        // canonicalized to f64). Incompatible with hf_f32_compat.
+        prec::Dtype dtype = prec::Dtype::F64;
+        // dtype != F64 only: skip the bf16/f16 materialization of attention scores
+        // and probabilities (S and P), rounding only the attention output — the
+        // semantics of a fused flash/sdpa kernel instead of HF's eager path.
+        bool attn_flash = false;
         MtpCapture *mtp_capture = nullptr;
         // multimodal: soft tokens (row-major [n_soft, H]) scattered over positions
         // whose mm token type is 1|2 (image/video), in order (L2319-2351)
@@ -809,6 +933,12 @@ namespace gemma4
     {
         ForwardHooks *hooks = opt.hooks;
         const bool compat = opt.hf_f32_compat;
+        const prec::Dtype dt = opt.dtype;
+        const bool lp = dt != prec::Dtype::F64;
+        if (compat && lp)
+            throw std::runtime_error("--hf-f32-compat is an f64-mode option; not valid with --dtype");
+        auto rnd = [dt](double x)
+        { return prec::round_act(dt, x); };
         const int64_t T = int64_t(ids.size()), H = c.hidden_size, nq = c.num_attention_heads;
         const int64_t V = c.vocab_size, L = c.num_hidden_layers;
         if (T < 1)
@@ -823,10 +953,12 @@ namespace gemma4
         std::map<std::string, RopeTable> rope;
         for (const auto &lt : c.layer_types)
             if (!rope.count(lt))
-                rope[lt] = build_rope_table(c, lt, T, compat);
+                rope[lt] = build_rope_table(c, lt, T, compat, dt);
 
-        // 1. scaled embedding (L1465-1476, L1607-1610); exact f64 sqrt (execution-dtype semantics)
-        const double embed_scale = std::sqrt(double(H));
+        // 1. scaled embedding (L1465-1476, L1607-1610). The embed_scale buffer is
+        // materialized at the storage dtype (bf16(f32(sqrt(H))) in a bf16 run —
+        // HF's own comment at L1607 documents sqrt(3072) becoming 55.5).
+        const double embed_scale = rnd(std::sqrt(double(H)));
         std::vector<double> h(size_t(T * H));
         // multimodal: image/video positions embed as PAD (L2323-2327) and are then
         // overwritten by the soft tokens (masked_scatter, L2349); the PAD-substituted
@@ -868,9 +1000,9 @@ namespace gemma4
         }
         for (int64_t t = 0; t < T; ++t)
         {
-            st::to_f64(*w.embed, llm_ids[size_t(t)] * H, H, &h[size_t(t * H)]);
+            load_vec(*w.embed, llm_ids[size_t(t)] * H, H, &h[size_t(t * H)], dt);
             for (int64_t j = 0; j < H; ++j)
-                h[size_t(t * H + j)] *= embed_scale;
+                h[size_t(t * H + j)] = rnd(h[size_t(t * H + j)] * embed_scale);
         }
         if (opt.mm_soft)
         {
@@ -916,27 +1048,32 @@ namespace gemma4
                 if (id >= c.vocab_size_per_layer_input)
                     throw std::runtime_error("token id out of PLE vocab range");
             ple.resize(size_t(T * L * P));
-            const double token_scale = std::sqrt(double(P)); // embed_tokens_per_layer scale
+            // embed_tokens_per_layer scale buffer, materialized at storage dtype
+            const double token_scale = rnd(std::sqrt(double(P)));
 #pragma omp parallel for schedule(static)
             for (int64_t t = 0; t < T; ++t)
             {
-                st::to_f64(*w.embed_per_layer, llm_ids[size_t(t)] * L * P, L * P, &ple[size_t(t * L * P)]);
+                load_vec(*w.embed_per_layer, llm_ids[size_t(t)] * L * P, L * P,
+                         &ple[size_t(t * L * P)], dt);
                 for (int64_t j = 0; j < L * P; ++j)
-                    ple[size_t(t * L * P + j)] *= token_scale;
+                    ple[size_t(t * L * P + j)] = rnd(ple[size_t(t * L * P + j)] * token_scale);
             }
             std::vector<double> proj(size_t(T * L * P));
-            gemm(*w.ple_model_proj, h.data(), proj.data(), T, H, L * P);
-            const double proj_scale = 1.0 / std::sqrt(double(H)); // per_layer_model_projection_scale
+            gemm(*w.ple_model_proj, h.data(), proj.data(), T, H, L * P, dt);
+            // per_layer_model_projection_scale: python-float scalar (f32 in opmath)
+            const double proj_scale = lp ? prec::round_f32(1.0 / std::sqrt(double(H)))
+                                         : 1.0 / std::sqrt(double(H));
 #pragma omp parallel for schedule(static)
             for (int64_t j = 0; j < T * L * P; ++j)
-                proj[size_t(j)] *= proj_scale;
+                proj[size_t(j)] = rnd(proj[size_t(j)] * proj_scale);
             std::vector<double> pnw(static_cast<size_t>(P));
-            st::to_f64(*w.ple_proj_norm, 0, P, pnw.data());
-            rmsnorm_rows(proj.data(), pnw.data(), c.rms_norm_eps, proj.data(), T * L, P, compat);
-            const double comb = std::sqrt(0.5); // per_layer_input_scale = 2**-0.5
+            load_vec(*w.ple_proj_norm, 0, P, pnw.data(), dt);
+            rmsnorm_rows(proj.data(), pnw.data(), c.rms_norm_eps, proj.data(), T * L, P, compat, dt);
+            // per_layer_input_scale = 2**-0.5 (python-float scalar); (a + b) * s is two ops
+            const double comb = lp ? prec::round_f32(std::sqrt(0.5)) : std::sqrt(0.5);
 #pragma omp parallel for schedule(static)
             for (int64_t j = 0; j < T * L * P; ++j)
-                ple[size_t(j)] = (proj[size_t(j)] + ple[size_t(j)]) * comb;
+                ple[size_t(j)] = rnd(rnd(proj[size_t(j)] + ple[size_t(j)]) * comb);
         }
 
         // KV sharing (L1204-1210): which layer stores full-length K/V per layer type
@@ -988,16 +1125,16 @@ namespace gemma4
             std::vector<double> lnw(static_cast<size_t>(H));
 
             // ---- attention block
-            st::to_f64(*lw.input_ln, 0, H, lnw.data());
-            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), T, H, compat);
+            load_vec(*lw.input_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), T, H, compat, dt);
 
-            gemm(*lw.q_proj, xn.data(), Q.data(), T, H, nq * D);
-            st::to_f64(*lw.q_norm, 0, D, qnw.data());
-            rmsnorm_rows(Q.data(), qnw.data(), c.rms_norm_eps, Q.data(), T * nq, D, compat);
+            gemm(*lw.q_proj, xn.data(), Q.data(), T, H, nq * D, dt);
+            load_vec(*lw.q_norm, 0, D, qnw.data(), dt);
+            rmsnorm_rows(Q.data(), qnw.data(), c.rms_norm_eps, Q.data(), T * nq, D, compat, dt);
 #pragma omp parallel for schedule(static) collapse(2)
             for (int64_t t = 0; t < T; ++t)
                 for (int64_t hh = 0; hh < nq; ++hh)
-                    apply_rope(&Q[size_t((t * nq + hh) * D)], rt, t, D);
+                    apply_rope(&Q[size_t((t * nq + hh) * D)], rt, t, D, dt);
 
             const double *Kp, *Vp;
             if (kv_shared)
@@ -1012,10 +1149,10 @@ namespace gemma4
             }
             else
             {
-                gemm(*lw.k_proj, xn.data(), K.data(), T, H, nkv * D);
+                gemm(*lw.k_proj, xn.data(), K.data(), T, H, nkv * D, dt);
                 if (lw.v_proj)
                 {
-                    gemm(*lw.v_proj, xn.data(), Vv.data(), T, H, nkv * D);
+                    gemm(*lw.v_proj, xn.data(), Vv.data(), T, H, nkv * D, dt);
                 }
                 else
                 {
@@ -1023,13 +1160,13 @@ namespace gemma4
                     std::memcpy(Vv.data(), K.data(), size_t(T * nkv * D) * 8);
                 }
                 // k_norm → rope (L1266-1267); v_norm, no rope (L1270)
-                st::to_f64(*lw.k_norm, 0, D, knw.data());
-                rmsnorm_rows(K.data(), knw.data(), c.rms_norm_eps, K.data(), T * nkv, D, compat);
-                rmsnorm_rows(Vv.data(), nullptr, c.rms_norm_eps, Vv.data(), T * nkv, D, compat);
+                load_vec(*lw.k_norm, 0, D, knw.data(), dt);
+                rmsnorm_rows(K.data(), knw.data(), c.rms_norm_eps, K.data(), T * nkv, D, compat, dt);
+                rmsnorm_rows(Vv.data(), nullptr, c.rms_norm_eps, Vv.data(), T * nkv, D, compat, dt);
 #pragma omp parallel for schedule(static) collapse(2)
                 for (int64_t t = 0; t < T; ++t)
                     for (int64_t g = 0; g < nkv; ++g)
-                        apply_rope(&K[size_t((t * nkv + g) * D)], rt, t, D);
+                        apply_rope(&K[size_t((t * nkv + g) * D)], rt, t, D, dt);
                 auto st_it = kv_store.find(c.layer_types[size_t(li)]);
                 if (st_it != kv_store.end() && st_it->second == li)
                 { // store_full_length_kv (L1275-1276)
@@ -1093,6 +1230,8 @@ namespace gemma4
                             a3 += q[d + 3] * k[d + 3];
                         }
                         double sc = (a0 + a1) + (a2 + a3);
+                        if (lp && !opt.attn_flash) // eager: S materializes at storage dtype
+                            sc = prec::round_act(dt, sc);
                         scores[tk] = sc;
                         mx = std::max(mx, sc);
                     }
@@ -1121,8 +1260,12 @@ namespace gemma4
                             scores[tk] = fmath::exp(scores[tk] - mx);
                             sum += scores[tk];
                         }
-                        for (int64_t tk = lo2; tk <= hi; ++tk)
-                            scores[tk] = scores[tk] / sum;
+                        if (lp && !opt.attn_flash) // P materializes at `.to(query.dtype)`
+                            for (int64_t tk = lo2; tk <= hi; ++tk)
+                                scores[tk] = prec::round_act(dt, scores[tk] / sum);
+                        else
+                            for (int64_t tk = lo2; tk <= hi; ++tk)
+                                scores[tk] = scores[tk] / sum;
                     }
                     double *o = &O[size_t((tq * nq + hh) * D)];
                     for (int64_t d = 0; d < D; ++d)
@@ -1134,64 +1277,89 @@ namespace gemma4
                         for (int64_t d = 0; d < D; ++d)
                             o[d] += p * v[d];
                     }
+                    if (lp) // P @ V materializes once
+                        for (int64_t d = 0; d < D; ++d)
+                            o[d] = prec::round_act(dt, o[d]);
                 }
             }
-            gemm(*lw.o_proj, O.data(), attn_out.data(), T, nq * D, H);
+            gemm(*lw.o_proj, O.data(), attn_out.data(), T, nq * D, H, dt);
 
             // h = residual + post_attention_layernorm(attn_out)   (L1428-1429)
-            st::to_f64(*lw.post_attn_ln, 0, H, lnw.data());
-            rmsnorm_rows(attn_out.data(), lnw.data(), c.rms_norm_eps, attn_out.data(), T, H, compat);
+            load_vec(*lw.post_attn_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(attn_out.data(), lnw.data(), c.rms_norm_eps, attn_out.data(), T, H,
+                         compat, dt);
             for (size_t j = 0; j < size_t(T * H); ++j)
-                h[j] = h[j] + attn_out[j];
+                h[j] = rnd(h[j] + attn_out[j]);
 
             // ---- MLP block (L1431-1450)
-            st::to_f64(*lw.pre_ffw_ln, 0, H, lnw.data());
-            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), T, H, compat);
-            gemm(*lw.gate, xn.data(), G.data(), T, H, I);
-            gemm(*lw.up, xn.data(), U.data(), T, H, I);
+            load_vec(*lw.pre_ffw_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), T, H, compat, dt);
+            gemm(*lw.gate, xn.data(), G.data(), T, H, I, dt);
+            gemm(*lw.up, xn.data(), U.data(), T, H, I, dt);
 #pragma omp parallel for schedule(static)
             for (int64_t j = 0; j < T * I; ++j)
-                G[size_t(j)] = gelu_tanh(G[size_t(j)]) * U[size_t(j)];
-            gemm(*lw.down, G.data(), M.data(), T, I, H);
+            {
+                if (lp)
+                {
+                    const double a = prec::round_act(
+                        dt, prec::gelu_tanh_f32chain(G[size_t(j)], [](double v)
+                                                     { return fmath::tanh(v); }));
+                    G[size_t(j)] = prec::round_act(dt, a * U[size_t(j)]);
+                }
+                else
+                    G[size_t(j)] = gelu_tanh(G[size_t(j)]) * U[size_t(j)];
+            }
+            gemm(*lw.down, G.data(), M.data(), T, I, H, dt);
 
             if (c.enable_moe_block)
             { // L1435-1447: combine dense MLP and expert mixture
-                st::to_f64(*lw.post_ffw_ln_1, 0, H, lnw.data());
-                rmsnorm_rows(M.data(), lnw.data(), c.rms_norm_eps, M.data(), T, H, compat); // h1
+                load_vec(*lw.post_ffw_ln_1, 0, H, lnw.data(), dt);
+                rmsnorm_rows(M.data(), lnw.data(), c.rms_norm_eps, M.data(), T, H, compat, dt); // h1
                 // router/experts operate on the pre-norm residual, which is still in h
-                moe_forward(c, lw, h.data(), T, moe_out.data(), compat);
-                st::to_f64(*lw.post_ffw_ln_2, 0, H, lnw.data());
+                moe_forward(c, lw, h.data(), T, moe_out.data(), compat, dt);
+                load_vec(*lw.post_ffw_ln_2, 0, H, lnw.data(), dt);
                 rmsnorm_rows(moe_out.data(), lnw.data(), c.rms_norm_eps, moe_out.data(), T, H,
-                             compat); // h2
+                             compat, dt); // h2
                 for (size_t j = 0; j < size_t(T * H); ++j)
-                    M[j] = M[j] + moe_out[j];
+                    M[j] = rnd(M[j] + moe_out[j]);
             }
 
-            st::to_f64(*lw.post_ffw_ln, 0, H, lnw.data());
-            rmsnorm_rows(M.data(), lnw.data(), c.rms_norm_eps, M.data(), T, H, compat);
+            load_vec(*lw.post_ffw_ln, 0, H, lnw.data(), dt);
+            rmsnorm_rows(M.data(), lnw.data(), c.rms_norm_eps, M.data(), T, H, compat, dt);
             for (size_t j = 0; j < size_t(T * H); ++j)
-                h[j] = h[j] + M[j];
+                h[j] = rnd(h[j] + M[j]);
 
             if (P > 0)
             { // PLE block (L1452-1459), before layer_scalar
-                gemm(*lw.ple_gate, h.data(), PG.data(), T, H, P);
+                gemm(*lw.ple_gate, h.data(), PG.data(), T, H, P, dt);
 #pragma omp parallel for schedule(static) collapse(2)
                 for (int64_t t = 0; t < T; ++t)
                     for (int64_t p = 0; p < P; ++p)
-                        PG[size_t(t * P + p)] =
-                            gelu_tanh(PG[size_t(t * P + p)]) * ple[size_t((t * L + li) * P + p)];
-                gemm(*lw.ple_proj, PG.data(), PH.data(), T, P, H);
-                st::to_f64(*lw.ple_norm, 0, H, lnw.data());
-                rmsnorm_rows(PH.data(), lnw.data(), c.rms_norm_eps, PH.data(), T, H, compat);
+                    {
+                        if (lp)
+                        {
+                            const double a = prec::round_act(
+                                dt, prec::gelu_tanh_f32chain(PG[size_t(t * P + p)], [](double v)
+                                                             { return fmath::tanh(v); }));
+                            PG[size_t(t * P + p)] =
+                                prec::round_act(dt, a * ple[size_t((t * L + li) * P + p)]);
+                        }
+                        else
+                            PG[size_t(t * P + p)] = gelu_tanh(PG[size_t(t * P + p)]) *
+                                                    ple[size_t((t * L + li) * P + p)];
+                    }
+                gemm(*lw.ple_proj, PG.data(), PH.data(), T, P, H, dt);
+                load_vec(*lw.ple_norm, 0, H, lnw.data(), dt);
+                rmsnorm_rows(PH.data(), lnw.data(), c.rms_norm_eps, PH.data(), T, H, compat, dt);
                 for (size_t j = 0; j < size_t(T * H); ++j)
-                    h[j] = h[j] + PH[j];
+                    h[j] = rnd(h[j] + PH[j]);
             }
 
             // h *= layer_scalar (L1461); trained bf16 scalar, exact in f64
             double ls;
-            st::to_f64(*lw.layer_scalar, 0, 1, &ls);
+            load_vec(*lw.layer_scalar, 0, 1, &ls, dt);
             for (size_t j = 0; j < size_t(T * H); ++j)
-                h[j] *= ls;
+                h[j] = rnd(h[j] * ls);
 
             if (hooks && li < L - 1)
                 hooks->on_hidden(li + 1, h.data(), H);
@@ -1199,8 +1367,8 @@ namespace gemma4
 
         // final norm (L1736) + tied lm_head + softcap (L2590-2597)
         std::vector<double> fnw(static_cast<size_t>(H));
-        st::to_f64(*w.final_norm, 0, H, fnw.data());
-        rmsnorm_rows(h.data(), fnw.data(), c.rms_norm_eps, h.data(), T, H, compat);
+        load_vec(*w.final_norm, 0, H, fnw.data(), dt);
+        rmsnorm_rows(h.data(), fnw.data(), c.rms_norm_eps, h.data(), T, H, compat, dt);
         if (hooks)
             hooks->on_hidden(L, h.data(), H);
 
@@ -1212,13 +1380,20 @@ namespace gemma4
         }
 
         std::vector<double> logits(size_t(T * V));
-        gemm(w.lm_head ? *w.lm_head : *w.embed, h.data(), logits.data(), T, H, V);
+        gemm(w.lm_head ? *w.lm_head : *w.embed, h.data(), logits.data(), T, H, V, dt);
         if (c.final_logit_softcapping != 0.0)
         {
+            // three separate tensor ops in HF (L1896-1899): /cap, tanh, *cap
             const double cap = c.final_logit_softcapping;
 #pragma omp parallel for schedule(static)
             for (int64_t j = 0; j < T * V; ++j)
-                logits[size_t(j)] = fmath::tanh(logits[size_t(j)] / cap) * cap;
+            {
+                if (lp)
+                    logits[size_t(j)] =
+                        rnd(rnd(fmath::tanh(rnd(logits[size_t(j)] / cap))) * cap);
+                else
+                    logits[size_t(j)] = fmath::tanh(logits[size_t(j)] / cap) * cap;
+            }
         }
         return logits;
     }

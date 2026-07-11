@@ -7,7 +7,7 @@
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp -Wall -Wextra
 
-gemma4-oracle: src/main.cpp src/gemma4.hpp src/mtp.hpp src/vision.hpp src/audio.hpp src/hf.hpp src/safetensors.hpp src/json.hpp src/fmath.hpp
+gemma4-oracle: src/main.cpp src/gemma4.hpp src/mtp.hpp src/vision.hpp src/audio.hpp src/hf.hpp src/safetensors.hpp src/json.hpp src/fmath.hpp src/rounding.hpp
 	$(CXX) $(CXXFLAGS) -o $@ src/main.cpp
 
 # accuracy harness for the libm-free math; links glibc libm as the yardstick

@@ -161,12 +161,14 @@ namespace gemma4
     // torch softplus: x > 20 ? x : log(1 + exp(x))
     inline double softplus(double x) { return x > 20.0 ? x : fmath::log(1.0 + fmath::exp(x)); }
 
-    // LayerNorm with weight but NO bias (elementwise_affine=True, bias=False)
+    // LayerNorm with weight but NO bias (elementwise_affine=True, bias=False).
+    // dt != F64: one output rounding (internals canonical f64).
     inline void layernorm_nobias_rows(const double *X, const st::Tensor &w, double *Y,
-                                      int64_t rows, int64_t dim, double eps)
+                                      int64_t rows, int64_t dim, double eps,
+                                      prec::Dtype dt = prec::Dtype::F64)
     {
         std::vector<double> ww(static_cast<size_t>(dim));
-        st::to_f64(w, 0, dim, ww.data());
+        load_vec(w, 0, dim, ww.data(), dt);
 #pragma omp parallel for schedule(static)
         for (int64_t r = 0; r < rows; ++r)
         {
@@ -181,20 +183,21 @@ namespace gemma4
                 v += (x[i] - mean) * (x[i] - mean);
             const double rstd = 1.0 / std::sqrt(v / double(dim) + eps);
             for (int64_t i = 0; i < dim; ++i)
-                y[i] = (x[i] - mean) * rstd * ww[size_t(i)];
+                y[i] = prec::round_act(dt, (x[i] - mean) * rstd * ww[size_t(i)]);
         }
     }
 
-    // Conv2d 3x3 stride 2 pad 1, no bias: in [Cin, H, W] -> out [Cout, ceil(H/2), ceil(W/2)]
+    // Conv2d 3x3 stride 2 pad 1, no bias: in [Cin, H, W] -> out [Cout, ceil(H/2), ceil(W/2)].
+    // dt != F64: weights at storage dtype; one output rounding per element (exact acc).
     inline void conv2d_s2(const st::Tensor &W, const std::vector<double> &in, int64_t Cin,
                           int64_t H, int64_t Wd, std::vector<double> &out, int64_t Cout,
-                          int64_t &Ho, int64_t &Wo)
+                          int64_t &Ho, int64_t &Wo, prec::Dtype dt = prec::Dtype::F64)
     {
         Ho = (H + 1) / 2;
         Wo = (Wd + 1) / 2;
         out.assign(size_t(Cout * Ho * Wo), 0.0);
         std::vector<double> wf(size_t(Cout * Cin * 9));
-        st::to_f64(W, 0, Cout * Cin * 9, wf.data());
+        load_vec(W, 0, Cout * Cin * 9, wf.data(), dt);
 #pragma omp parallel for schedule(static) collapse(2)
         for (int64_t co = 0; co < Cout; ++co)
             for (int64_t oy = 0; oy < Ho; ++oy)
@@ -211,7 +214,7 @@ namespace gemma4
                                 acc += wf[size_t(((co * Cin + ci) * 3 + ky) * 3 + kx)] *
                                        in[size_t((ci * H + iy) * Wd + ix)];
                             }
-                    out[size_t((co * Ho + oy) * Wo + ox)] = acc;
+                    out[size_t((co * Ho + oy) * Wo + ox)] = prec::round_act(dt, acc);
                 }
     }
 
@@ -220,31 +223,42 @@ namespace gemma4
     inline void audio_forward(const AudioConfig &a, AudioWeights &w,
                               const std::vector<double> &feats, int64_t F, int64_t mel,
                               int64_t valid_frames, std::vector<double> &soft_out,
-                              int64_t &n_soft, bool compat)
+                              int64_t &n_soft, bool compat,
+                              prec::Dtype dt = prec::Dtype::F64)
     {
+        const bool lp = dt != prec::Dtype::F64;
+        auto rnd = [dt](double x)
+        { return prec::round_act(dt, x); };
         const int64_t Ht = a.text_hidden;
         if (a.unified)
         {
             if (mel != a.output_proj_dims && mel != a.audio_embed_dim)
                 throw std::runtime_error("unified audio: unexpected frame dim");
             std::vector<double> h(feats.begin(), feats.begin() + valid_frames * mel);
-            rmsnorm_rows(h.data(), nullptr, a.rms_eps, h.data(), valid_frames, mel, compat);
+            if (lp) // raw f32 frames cast to storage dtype at the embedder (L873-874)
+                for (auto &v : h)
+                    v = rnd(v);
+            rmsnorm_rows(h.data(), nullptr, a.rms_eps, h.data(), valid_frames, mel, compat, dt);
             soft_out.assign(size_t(valid_frames * Ht), 0.0);
-            gemm(*w.embed_proj, h.data(), soft_out.data(), valid_frames, mel, Ht);
+            gemm(*w.embed_proj, h.data(), soft_out.data(), valid_frames, mel, Ht, dt);
             n_soft = valid_frames;
             return;
         }
         if (mel != a.conv_ch0)
             throw std::runtime_error("audio: mel bins must equal subsampling_conv_channels[0]");
 
-        // ---- SSCP. The mask zeroes invalid frames before each conv (L372-374).
+        // ---- SSCP. The mask zeroes invalid frames before each conv (L372-374);
+        // the conv input casts to the storage dtype (`.to(conv.weight.dtype)`, L376).
         std::vector<double> x(feats); // [1, F, mel] as [Cin=1][H=F][W=mel]
         for (int64_t t = valid_frames; t < F; ++t)
             for (int64_t j = 0; j < mel; ++j)
                 x[size_t(t * mel + j)] = 0.0;
+        if (lp)
+            for (auto &v : x)
+                v = rnd(v);
         int64_t H1, W1, H2, W2;
         std::vector<double> c0, c1;
-        conv2d_s2(*w.conv0, x, 1, F, mel, c0, a.conv_ch0, H1, W1);
+        conv2d_s2(*w.conv0, x, 1, F, mel, c0, a.conv_ch0, H1, W1, dt);
         // LayerNorm over channels: permute to [H, W, C] rows
         {
             std::vector<double> tmp(size_t(H1 * W1 * a.conv_ch0));
@@ -252,7 +266,8 @@ namespace gemma4
                 for (int64_t y = 0; y < H1; ++y)
                     for (int64_t z = 0; z < W1; ++z)
                         tmp[size_t((y * W1 + z) * a.conv_ch0 + c)] = c0[size_t((c * H1 + y) * W1 + z)];
-            layernorm_nobias_rows(tmp.data(), *w.conv0_ln, tmp.data(), H1 * W1, a.conv_ch0, a.rms_eps);
+            layernorm_nobias_rows(tmp.data(), *w.conv0_ln, tmp.data(), H1 * W1, a.conv_ch0,
+                                  a.rms_eps, dt);
             for (int64_t c = 0; c < a.conv_ch0; ++c)
                 for (int64_t y = 0; y < H1; ++y)
                     for (int64_t z = 0; z < W1; ++z)
@@ -265,14 +280,15 @@ namespace gemma4
             for (int64_t y = valid1; y < H1; ++y)
                 for (int64_t z = 0; z < W1; ++z)
                     c0[size_t((c * H1 + y) * W1 + z)] = 0.0;
-        conv2d_s2(*w.conv1, c0, a.conv_ch0, H1, W1, c1, a.conv_ch1, H2, W2);
+        conv2d_s2(*w.conv1, c0, a.conv_ch0, H1, W1, c1, a.conv_ch1, H2, W2, dt);
         {
             std::vector<double> tmp(size_t(H2 * W2 * a.conv_ch1));
             for (int64_t c = 0; c < a.conv_ch1; ++c)
                 for (int64_t y = 0; y < H2; ++y)
                     for (int64_t z = 0; z < W2; ++z)
                         tmp[size_t((y * W2 + z) * a.conv_ch1 + c)] = c1[size_t((c * H2 + y) * W2 + z)];
-            layernorm_nobias_rows(tmp.data(), *w.conv1_ln, tmp.data(), H2 * W2, a.conv_ch1, a.rms_eps);
+            layernorm_nobias_rows(tmp.data(), *w.conv1_ln, tmp.data(), H2 * W2, a.conv_ch1,
+                                  a.rms_eps, dt);
             for (int64_t c = 0; c < a.conv_ch1; ++c)
                 for (int64_t y = 0; y < H2; ++y)
                     for (int64_t z = 0; z < W2; ++z)
@@ -288,7 +304,7 @@ namespace gemma4
                 for (int64_t c = 0; c < a.conv_ch1; ++c)
                     seq[size_t(y * feat_dim + z * a.conv_ch1 + c)] = c1[size_t((c * H2 + y) * W2 + z)];
         std::vector<double> h(size_t(T * a.hidden));
-        gemm(*w.input_proj, seq.data(), h.data(), T, feat_dim, a.hidden);
+        gemm(*w.input_proj, seq.data(), h.data(), T, feat_dim, a.hidden, dt);
         const char *dbg = getenv("GEMMA4_AUDIO_DEBUG");
         auto dump_stage = [&](const std::string &name, const std::vector<double> &v)
         {
@@ -311,7 +327,21 @@ namespace gemma4
                 for (int64_t j = 0; j < half; ++j)
                 {
                     double t = posv * fmath::exp(double(j) * -inc);
-                    if (compat)
+                    if (lp)
+                    {
+                        // inv_timescales buffer: instantiated at storage dtype, values
+                        // computed in f32 by _init_weights then cast (measured chain,
+                        // py/probe_bf16.py): rnd16(rnd32(exp(rnd32(j * f32(-inc)))))
+                        const float arg = float(j) * float(-inc);
+                        const double it =
+                            rnd(double(float(fmath::exp(double(arg)))));
+                        // scaled_time = position * inv_timescales (int64 x storage
+                        // tensor -> storage), then sin/cos round at materialization
+                        const double st = rnd(posv * it);
+                        rel_emb[size_t(p * a.hidden + j)] = rnd(fmath::sin(st));
+                        rel_emb[size_t(p * a.hidden + half + j)] = rnd(fmath::cos(st));
+                    }
+                    else if (compat)
                     { // stock: f32 inv_timescales buffer + f32 product
                         float t32 = float(posv) * float(fmath::exp(double(j) * -inc));
                         rel_emb[size_t(p * a.hidden + j)] = double(float(fmath::sin(double(t32))));
@@ -327,8 +357,11 @@ namespace gemma4
         }
 
         const int64_t nh = a.heads, D = a.head_dim, win = a.left - 1; // past incl self
-        const double q_scale = (1.0 / std::sqrt(double(D))) / fmath::log(2.0);
-        const double k_scale = fmath::log(1.0 + fmath::exp(1.0)) / fmath::log(2.0);
+        const double q_scale_f64 = (1.0 / std::sqrt(double(D))) / fmath::log(2.0);
+        const double k_scale_f64 = fmath::log(1.0 + fmath::exp(1.0)) / fmath::log(2.0);
+        // python-float scalars enter the f32 region as f32 values
+        const double q_scale = lp ? prec::round_f32(q_scale_f64) : q_scale_f64;
+        const double k_scale = lp ? prec::round_f32(k_scale_f64) : k_scale_f64;
 
         std::vector<double> buf1(size_t(T * a.hidden)), buf2(size_t(T * 4 * a.hidden));
         std::vector<double> Q(size_t(T * a.hidden)), K(size_t(T * a.hidden)),
@@ -338,28 +371,41 @@ namespace gemma4
 
         auto rms = [&](const st::Tensor &wt, const double *in, double *out, int64_t rows)
         {
-            st::to_f64(wt, 0, a.hidden, nw.data());
-            rmsnorm_rows(in, nw.data(), a.rms_eps, out, rows, a.hidden, compat);
+            load_vec(wt, 0, a.hidden, nw.data(), dt);
+            rmsnorm_rows(in, nw.data(), a.rms_eps, out, rows, a.hidden, compat, dt);
         };
         auto clamp_all = [&](double *p, int64_t n)
         {
-            for (int64_t i = 0; i < n; ++i)
-                p[i] = std::min(std::max(p[i], -a.grad_clip), a.grad_clip);
+            // torch.clamp on a storage-dtype tensor materializes: a clamped value
+            // becomes rnd(bound) (f32(1e10) is exact; its bf16 rounding is not 1e10)
+            if (lp)
+                for (int64_t i = 0; i < n; ++i)
+                    p[i] = rnd(std::min(std::max(p[i], -a.grad_clip), a.grad_clip));
+            else
+                for (int64_t i = 0; i < n; ++i)
+                    p[i] = std::min(std::max(p[i], -a.grad_clip), a.grad_clip);
         };
         auto ffw_block = [&](const AudioFFW &f, std::vector<double> &hh)
         {
             std::vector<double> r(hh);
             clamp_all(hh.data(), T * a.hidden);
             rms(*f.pre_norm, hh.data(), buf1.data(), T);
-            clip_gemm(f.l1, buf1, buf2.data(), T, a.hidden, a.hidden * 4);
+            clip_gemm(f.l1, buf1, buf2.data(), T, a.hidden, a.hidden * 4, dt);
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < T * a.hidden * 4; ++i)
-                buf2[size_t(i)] = silu(buf2[size_t(i)]);
-            clip_gemm(f.l2, buf2, hh.data(), T, a.hidden * 4, a.hidden);
+                buf2[size_t(i)] = lp ? rnd(silu(buf2[size_t(i)])) : silu(buf2[size_t(i)]);
+            clip_gemm(f.l2, buf2, hh.data(), T, a.hidden * 4, a.hidden, dt);
             clamp_all(hh.data(), T * a.hidden);
             rms(*f.post_norm, hh.data(), hh.data(), T);
-            for (int64_t i = 0; i < T * a.hidden; ++i)
-                hh[size_t(i)] = hh[size_t(i)] * a.residual_weight + r[size_t(i)];
+            if (lp)
+            { // `hidden *= 0.5; hidden += residual` — two materializations (L444-445)
+                for (int64_t i = 0; i < T * a.hidden; ++i)
+                    hh[size_t(i)] =
+                        rnd(rnd(hh[size_t(i)] * a.residual_weight) + r[size_t(i)]);
+            }
+            else
+                for (int64_t i = 0; i < T * a.hidden; ++i)
+                    hh[size_t(i)] = hh[size_t(i)] * a.residual_weight + r[size_t(i)];
         };
 
         for (auto &L : w.layers)
@@ -369,15 +415,33 @@ namespace gemma4
             clamp_all(h.data(), T * a.hidden);
             rms(*L.norm_pre_attn, h.data(), buf1.data(), T);
 
-            clip_gemm(L.q, buf1, Q.data(), T, a.hidden, a.hidden);
-            clip_gemm(L.k, buf1, K.data(), T, a.hidden, a.hidden);
-            clip_gemm(L.v, buf1, Vv.data(), T, a.hidden, a.hidden);
-            gemm(*L.rel_k, rel_emb.data(), relk.data(), n_rel, a.hidden, a.hidden);
-            st::to_f64(*L.per_dim_scale, 0, D, pds.data());
+            clip_gemm(L.q, buf1, Q.data(), T, a.hidden, a.hidden, dt);
+            clip_gemm(L.k, buf1, K.data(), T, a.hidden, a.hidden, dt);
+            clip_gemm(L.v, buf1, Vv.data(), T, a.hidden, a.hidden, dt);
+            gemm(*L.rel_k, rel_emb.data(), relk.data(), n_rel, a.hidden, a.hidden, dt);
+            load_vec(*L.per_dim_scale, 0, D, pds.data(), dt);
             std::vector<double> qmul(static_cast<size_t>(D));
+            std::vector<double> spd(static_cast<size_t>(D));
             for (int64_t d = 0; d < D; ++d)
-                qmul[size_t(d)] = q_scale * softplus(pds[size_t(d)]);
-            if (compat)
+            {
+                // F.softplus(per_dim_scale) materializes at storage dtype (L318)
+                spd[size_t(d)] = lp ? rnd(softplus(pds[size_t(d)])) : softplus(pds[size_t(d)]);
+                qmul[size_t(d)] = q_scale * spd[size_t(d)];
+            }
+            if (lp)
+            { // f32 region (L314-319): q/k/v upcast exactly; q * q_scale and
+              // * softplus(...) are two f32 ops; k * k_scale one
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t j = 0; j < a.hidden; ++j)
+                    {
+                        double &qv = Q[size_t(t * a.hidden + j)];
+                        qv = prec::round_f32(
+                            prec::round_f32(qv * q_scale) * spd[size_t(j % D)]);
+                        double &kv = K[size_t(t * a.hidden + j)];
+                        kv = prec::round_f32(kv * k_scale);
+                    }
+            }
+            else if (compat)
             { // stock casts q/k/v to f32 before scaling (L314-319)
                 for (int64_t i = 0; i < T * a.hidden; ++i)
                 {
@@ -425,8 +489,23 @@ namespace gemma4
                             ac += q[d] * k[d];
                             bd += q[d] * rk[d];
                         }
-                        double s = ac + bd;
-                        s = fmath::tanh(s / a.logit_cap) * a.logit_cap;
+                        double s;
+                        if (lp)
+                        { // f32 region: matrix_ac / matrix_bd are separate f32
+                          // matmuls, then +, /cap, tanh, *cap each materialize f32
+                          // (L331-341); cap is the storage-dtype softcap buffer (50)
+                            ac = prec::round_f32(ac);
+                            bd = prec::round_f32(bd);
+                            s = prec::round_f32(ac + bd);
+                            s = prec::round_f32(s / a.logit_cap);
+                            s = prec::round_f32(fmath::tanh(s));
+                            s = prec::round_f32(s * a.logit_cap);
+                        }
+                        else
+                        {
+                            s = ac + bd;
+                            s = fmath::tanh(s / a.logit_cap) * a.logit_cap;
+                        }
                         sc[size_t(tk - lo)] = s;
                         mx = std::max(mx, s);
                     }
@@ -452,8 +531,12 @@ namespace gemma4
                             s = fmath::exp(s - mx);
                             sum += s;
                         }
-                        for (auto &s : sc)
-                            s /= sum;
+                        if (lp) // softmax(dtype=f32).to(value.dtype) — value is f32
+                            for (auto &s : sc)
+                                s = prec::round_f32(s / sum);
+                        else
+                            for (auto &s : sc)
+                                s /= sum;
                     }
                     for (int64_t tk = lo; tk <= hi; ++tk)
                     {
@@ -462,20 +545,29 @@ namespace gemma4
                         for (int64_t d = 0; d < D; ++d)
                             o[d] += p * v[d];
                     }
+                    if (lp)
+                    { // P @ V is an f32 matmul; `.to(hidden.dtype)` rounds to storage
+                        for (int64_t d = 0; d < D; ++d)
+                            o[d] = rnd(prec::round_f32(o[d]));
+                    }
                 }
-            clip_gemm(L.post, O, buf1.data(), T, a.hidden, a.hidden);
+            clip_gemm(L.post, O, buf1.data(), T, a.hidden, a.hidden, dt);
             clamp_all(buf1.data(), T * a.hidden);
             rms(*L.norm_post_attn, buf1.data(), buf1.data(), T);
-            for (int64_t i = 0; i < T * a.hidden; ++i)
-                h[size_t(i)] = buf1[size_t(i)] + residual[size_t(i)];
+            if (lp)
+                for (int64_t i = 0; i < T * a.hidden; ++i)
+                    h[size_t(i)] = rnd(buf1[size_t(i)] + residual[size_t(i)]);
+            else
+                for (int64_t i = 0; i < T * a.hidden; ++i)
+                    h[size_t(i)] = buf1[size_t(i)] + residual[size_t(i)];
 
             // lconv1d
             {
                 std::vector<double> r(h);
                 rms(*L.lconv_pre_norm, h.data(), buf1.data(), T);
                 std::vector<double> g2(size_t(T * a.hidden * 2));
-                clip_gemm(L.lconv_start, buf1, g2.data(), T, a.hidden, a.hidden * 2);
-                // GLU(dim=-1): first half * sigmoid(second half)
+                clip_gemm(L.lconv_start, buf1, g2.data(), T, a.hidden, a.hidden * 2, dt);
+                // GLU(dim=-1): first half * sigmoid(second half) — one materialization
                 std::vector<double> gl(size_t(T * a.hidden));
 #pragma omp parallel for schedule(static)
                 for (int64_t t = 0; t < T; ++t)
@@ -483,11 +575,12 @@ namespace gemma4
                     {
                         const double x1 = g2[size_t(t * 2 * a.hidden + j)];
                         const double x2 = g2[size_t(t * 2 * a.hidden + a.hidden + j)];
-                        gl[size_t(t * a.hidden + j)] = x1 * (1.0 / (1.0 + fmath::exp(-x2)));
+                        const double v = x1 * (1.0 / (1.0 + fmath::exp(-x2)));
+                        gl[size_t(t * a.hidden + j)] = lp ? rnd(v) : v;
                     }
                 // depthwise causal conv1d, kernel k, left pad k-1, no bias
                 std::vector<double> kw(size_t(a.hidden * a.conv_kernel));
-                st::to_f64(*L.lconv_dw, 0, a.hidden * a.conv_kernel, kw.data());
+                load_vec(*L.lconv_dw, 0, a.hidden * a.conv_kernel, kw.data(), dt);
                 std::vector<double> cv(size_t(T * a.hidden), 0.0);
 #pragma omp parallel for schedule(static)
                 for (int64_t j = 0; j < a.hidden; ++j)
@@ -500,16 +593,20 @@ namespace gemma4
                             if (src >= 0)
                                 acc += kw[size_t(j * a.conv_kernel + kk)] * gl[size_t(src * a.hidden + j)];
                         }
-                        cv[size_t(t * a.hidden + j)] = acc;
+                        cv[size_t(t * a.hidden + j)] = lp ? rnd(acc) : acc;
                     }
                 clamp_all(cv.data(), T * a.hidden);
                 rms(*L.lconv_conv_norm, cv.data(), cv.data(), T);
 #pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < T * a.hidden; ++i)
-                    cv[size_t(i)] = silu(cv[size_t(i)]);
-                clip_gemm(L.lconv_end, cv, h.data(), T, a.hidden, a.hidden);
-                for (int64_t i = 0; i < T * a.hidden; ++i)
-                    h[size_t(i)] += r[size_t(i)];
+                    cv[size_t(i)] = lp ? rnd(silu(cv[size_t(i)])) : silu(cv[size_t(i)]);
+                clip_gemm(L.lconv_end, cv, h.data(), T, a.hidden, a.hidden, dt);
+                if (lp)
+                    for (int64_t i = 0; i < T * a.hidden; ++i)
+                        h[size_t(i)] = rnd(h[size_t(i)] + r[size_t(i)]);
+                else
+                    for (int64_t i = 0; i < T * a.hidden; ++i)
+                        h[size_t(i)] += r[size_t(i)];
             }
 
             ffw_block(L.ffw2, h);
@@ -520,16 +617,18 @@ namespace gemma4
 
         // output_proj (with bias) on valid frames -> embed_audio -> text space
         std::vector<double> proj(size_t(valid2 * a.output_proj_dims));
-        gemm(*w.out_proj_w, h.data(), proj.data(), valid2, a.hidden, a.output_proj_dims);
+        gemm(*w.out_proj_w, h.data(), proj.data(), valid2, a.hidden, a.output_proj_dims, dt,
+             /*round_out=*/false);
         std::vector<double> ob(static_cast<size_t>(a.output_proj_dims));
-        st::to_f64(*w.out_proj_b, 0, a.output_proj_dims, ob.data());
+        load_vec(*w.out_proj_b, 0, a.output_proj_dims, ob.data(), dt);
         for (int64_t t = 0; t < valid2; ++t)
             for (int64_t j = 0; j < a.output_proj_dims; ++j)
-                proj[size_t(t * a.output_proj_dims + j)] += ob[size_t(j)];
+                proj[size_t(t * a.output_proj_dims + j)] = prec::round_act(
+                    dt, proj[size_t(t * a.output_proj_dims + j)] + ob[size_t(j)]);
         rmsnorm_rows(proj.data(), nullptr, a.rms_eps, proj.data(), valid2, a.output_proj_dims,
-                     compat);
+                     compat, dt);
         soft_out.assign(size_t(valid2 * Ht), 0.0);
-        gemm(*w.embed_proj, proj.data(), soft_out.data(), valid2, a.output_proj_dims, Ht);
+        gemm(*w.embed_proj, proj.data(), soft_out.data(), valid2, a.output_proj_dims, Ht, dt);
         dump_stage("soft", soft_out);
         dump_stage("proj", proj);
         n_soft = valid2;

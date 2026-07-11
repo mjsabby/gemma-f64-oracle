@@ -55,6 +55,15 @@ make          # g++ -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp
 # with draft_tokens} alongside the usual backbone dumps.
 ./gemma4-oracle --model google/gemma-4-31B-it --mtp google/gemma-4-31B-it-assistant \
     --ids out/ids.txt --out out/run3 --draft 8
+
+# BF16 execution semantics (the referee target for GPU/accelerator ports, which
+# are bf16/f16-native): storage-dtype values at every point stock HF materializes
+# a tensor, exact f64 arithmetic in between — verified BITWISE against a rounding-
+# instrumented HF reference across the whole family + MTP + vision + audio.
+# --attn flash skips the eager materialization of attention scores/probs (fused-
+# kernel semantics). --dtype f16 uses the same machinery.
+./gemma4-oracle --model google/gemma-4-31B-it --ids out/ids.txt \
+    --out out/run4 --dtype bf16
 ```
 
 `--model` accepts a snapshot directory or a repo id resolved through the local
@@ -93,9 +102,11 @@ Python tooling (uses the `/home/muks/torch` env):
 
 | script | purpose |
 |---|---|
-| `py/ref_forward.py` | HF-transformers f64 forward: `--load full` (tiny) or `--load streamed` (31B, weights materialized layer-by-layer); `--pure` lifts HF's three hard-coded f32 casts to f64 |
+| `py/ref_forward.py` | HF-transformers f64 forward: `--load full` (tiny) or `--load streamed` (31B, weights materialized layer-by-layer); `--pure` lifts HF's three hard-coded f32 casts to f64; `--dtype bf16\|f16` runs stock torch in that dtype, or (with `--pure`) the rounding-instrumented reference the oracle's `--dtype` is gated against |
 | `py/make_tiny.py` | tiny random Gemma4 checkpoint exercising every 31B feature |
 | `py/diff_logits.py` | compare two dump dirs |
+| `py/diff_lp.py` | compare two low-precision dump dirs: ulp distances in the storage grid, argmax agreement, per-layer flip tables |
+| `py/probe_bf16.py` | measures the torch bf16/f16 semantics the oracle replicates (cast chains, per-op materialization, gelu kernel structure, buffer instantiation) |
 | `py/encode_prompt.py` | prompt → token ids (chat template optional) |
 
 ## Numerics policy (what "oracle" means here)
@@ -119,8 +130,18 @@ cloud set by torch's SLEEF ulps and vectorized f32 reduction orders, which no
 independent implementation reproduces bit-for-bit. Pure f64 remains the default
 and the verified contract.
 
-Scope: text-only, batch 1, prefill logits (no KV-cache decode path, no
-vision/audio towers, no MoE/PLE variants — the loader rejects configs that use
-them). `layer_scalar`, `attention_k_eq_v` (V = pre-norm K projection),
-unscaled `v_norm`, dual head dims, partial "proportional" RoPE and the logit
-softcap are all implemented per the installed transformers 5.13.0 source.
+`--dtype bf16|f16` executes canonical low-precision storage semantics (see
+ARCHITECTURE.md "Low-precision execution modes"): rounded exactly where a stock
+`from_pretrained(dtype=bfloat16)` run materializes tensors, exact f64 arithmetic
+between those points. Verified **bitwise** (logits and every per-layer hidden
+state, zero differing bytes) against a rounding-instrumented HF reference on all
+five checkpoints, all five MTP pairs, vision (all three mask regimes) and audio;
+the measured gap to *stock* torch bf16 is the f32-gemm-accumulation floor that
+separates any two correct bf16 implementations (VERIFICATION.md has the tables —
+e.g. 31B: most logits within a few bf16 ulp, greedy argmax 116/116). Determinism
+and the libm-free property carry over unchanged.
+
+Scope: batch 1, prefill logits (+ greedy MTP drafting via `--mtp`); vision and
+audio run from the HF processors' dumped outputs (`--mm-inputs`,
+`--audio-inputs`). Everything is implemented per the installed transformers
+5.13.0 source, in f64 (default), bf16 or f16 execution semantics.

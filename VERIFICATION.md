@@ -330,3 +330,114 @@ only changes the dtype of three intermediate computations.
   PLE, KV-sharing, double-wide MLP, bidirectional-text variants rather than guessing).
 - Prefill only; a future KV-cache decode path must be re-verified (a full-context
   re-forward of prompt+generated tokens is the natural self-check).
+
+## BF16 / F16 execution modes (`--dtype`)
+
+Purpose: GPU and accelerator implementations run in bf16/f16, so the referee
+needs a low-precision target whose distance-to-correct is characterizable. The
+oracle's `--dtype bf16|f16` executes the canonical storage semantics spelled out
+in ARCHITECTURE.md ("Low-precision execution modes"): storage-dtype values at
+exactly the tensor materialization points of a stock low-precision HF run, exact
+f64 arithmetic in between.
+
+### Method: a two-tier gate, again
+
+1. **Instrumented reference (the correctness gate).** `py/ref_forward.py --dtype
+   bf16 --pure` runs HF's own model classes in f64 with rounding inserted at the
+   same materialization points (rewritten forwards; same streamed loader as the
+   f64 gates). Oracle vs instrumented reference must agree **bitwise** — the
+   storage rounding quantizes away sub-ulp implementation noise (f64 reduction
+   order, ≤1-ulp transcendental differences survive only at ~2^-45-probability
+   boundary ties), so unlike the f64 gates, exact equality is the expectation,
+   not a floor.
+2. **Stock torch (the quirk floor).** `--dtype bf16` without `--pure` is a real
+   `from_pretrained(dtype=bfloat16, attn_implementation="eager")` run. Its
+   distance to the oracle measures what stock's f32-accumulated gemms and SLEEF
+   f32 kernels do to a bf16 computation — the irreducible spread *any* two
+   correct bf16 implementations exhibit.
+
+Underlying torch semantics (cast chain, per-op materialization, gelu's stepwise
+f32 kernel, buffer instantiation chains, topk/argmax tie orders) were measured
+directly: `py/probe_bf16.py` (casts 0/990k vs torch incl. crafted double-rounding
+traps and f16 subnormals; add/mul/silu/softplus/tanh == rnd(exact) at 0/500k;
+gelu association pinned to 0.44% = SLEEF-tanh-ulp floor).
+
+### Results: oracle vs instrumented reference — bitwise everywhere
+
+Every comparison below is exact equality of `logits.bin` **and every per-layer
+hidden dump** (`cmp`, zero differing bytes).
+
+- Tiny text suite: 7 checkpoints (tiny_model, untied, **f32-stored** (exercises
+  the load cast), rope-factor, forced-last-sliding, PLE, MoE) × {bf16, f16} ×
+  {eager, flash} × 2 prompts = **56/56 bitwise**. (The MoE case initially exposed
+  torch.topk's introselect tie order — resolved by defining ties→lower-index as
+  the oracle contract; see ARCHITECTURE.md.)
+- Real checkpoints, bf16 eager: **gemma-4-31B-it** (61 dumps; plus a second run
+  at T=742 > sliding_window=512, crossing the window on a real model),
+  **12B** (49), **E2B** (36), **E4B** (43), **26B-A4B** (31) — all bitwise.
+- MTP, bf16: tiny_assistant + tiny_assistant_ordered × {bf16, f16} bitwise with
+  identical draft tokens; all five real `-it` + `-assistant` pairs bitwise
+  (assistant logits) with identical 8-token drafts.
+- Vision, bf16: tiny_vision + tiny_plevis × {bf16, f16} bitwise; real gates on
+  E2B-it (causal mask regime + live clip bounds), 12B-it (unified encoder-free +
+  Gemma3-style masks), 31B-it (tower + blockwise sliding masks + standardize) —
+  all bitwise including all text hidden dumps.
+- Audio, bf16: tiny_audio × {bf16, f16} bitwise; E2B-it / E4B-it (conformer) and
+  12B-it (encoder-free) all bitwise.
+- f16 on a real checkpoint: E2B bitwise (36 dumps), all values finite
+  (max |hidden| ≈ 106 vs f16 max 65504). One harness bug was found on the way:
+  streamed layer weights materialize after the whole-model fixup pass and were
+  missing the f16 load-cast — invisible in bf16 (identity), dense 1-ulp flips in
+  f16. Fixed in `materialize(round_dtype=)`; the oracle side was already correct
+  (an independent exact recompute of the diverging layer matched the oracle
+  bitwise before the fix).
+- Determinism: bf16 runs bitwise-identical across `--threads` values, as in f64.
+
+### Results: oracle vs stock torch bf16 (the floor)
+
+Tiny checkpoints (K=64): tiny_untied and tiny_f32 are **bitwise equal to stock**;
+tiny_model/lastsliding differ on 51/12288 logits at mean 1.6 ulp; tiny_ple first
+diverges at layer 8 with 8 elements at ≤5 ulp; tiny_moe shows the expected
+routing-tie divergence (stock's introselect vs canonical lower-index) — argmax
+agreement 18/24 with all divergence downstream of one flipped expert set.
+
+Real checkpoints (T=43 prompt; 31B T=116): stock's f32-accumulated gemms at real
+K flip ~0.02–0.3% of each gemm's outputs by ±1 ulp (trained-weight dots cancel
+heavily, so accumulation error is large relative to results); the flips cascade
+to most elements differing by a few ulp at the logits, while greedy structure
+stays intact:
+
+| model | logits differing | mean ulp (differing) | max abs | argmax agreement |
+|---|---|---|---|---|
+| E2B | 84% | 147 (sign-crossers near 0 inflate; typ. 1-2) | 0.5 | 42/43 (flip is an exact bf16 logit tie) |
+| E4B | 89% | 208 | 0.75 | 43/43 |
+| 12B | 88% | 207 | 0.94 | 42/43 (exact tie) |
+| 26B-A4B | 89% | 261 | 1.13 | 43/43 |
+| 31B-it | 89% | 159 | 3.16 | **116/116** |
+
+Attribution is measured, not assumed: (a) hidden_00 is bitwise on all models
+(embedding path exact); (b) module-level first divergence on E2B layer 0 shows
+q_proj 17/88064, k_proj 0/11008, attention P 2/14792 — sparse gemm-boundary
+flips, everything else cascade; (c) a three-way experiment on the same q_proj —
+oneDNN bf16 gemm vs an f32-upcast matmul vs exact-f64 — gives pairwise distances
+17, 17, and 8 out of 88064: **two legitimate f32-accumulation orders differ from
+each other as much as either differs from exact**, so the oracle sits inside the
+spread of real implementations, and no bf16 implementation can be closer to all
+of them than this floor. Stock itself is thread-count-stable (0 diffs), i.e. the
+floor is between implementations, not within one.
+
+MTP under stock bf16 (E2B-it): stock's own draft loop produces the **identical
+8 draft tokens** as the oracle. Vision under stock bf16 (E2B-it): all 12 argmax
+disagreements fall inside the image-token span (positions that "predict" from
+soft tokens); all 13 post-image text positions agree.
+
+### What to expect when refereeing a bf16 implementation
+
+Compare against `--dtype bf16` (eager for HF-style kernels that materialize
+attention scores in bf16; `--attn flash` for fused-softmax kernels). A correct
+implementation with f32-accumulated gemms should show the stock-floor signature:
+hidden_00 bitwise, sparse ±1-ulp flips appearing at gemm outputs, cascade with
+depth, high argmax agreement with disagreements explainable as near-ties (use
+`py/diff_lp.py`, which reports ulp distances and per-layer flip tables). A map
+bug looks different: dense first-layer divergence at >1 ulp, or hidden_00
+differing at all.
