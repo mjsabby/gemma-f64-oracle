@@ -8,7 +8,12 @@ Verified checkpoints: **gemma-4-31B-it**, **gemma-4-12B** (Gemma4Unified),
 **gemma-4-E2B / E4B** (per-layer embeddings, KV-shared layers, double-wide MLP),
 **gemma-4-26B-A4B** (MoE: 128 experts, top-8). Feature coverage: dual head dims,
 `attention_k_eq_v`, sliding/full layer mix, partial "proportional" RoPE,
-`layer_scalar`, logit softcap, PLE, KV sharing, double-wide MLP, MoE routing.
+`layer_scalar`, logit softcap, PLE, KV sharing, double-wide MLP, MoE routing,
+**MTP assistant drafting** (`--mtp`), **vision** (`--mm-inputs`: SigLIP-style tower
+and the 12B's encoder-free embedder, all three multimodal mask regimes), and
+**audio** (`--audio-inputs`: the USM conformer on E2B/E4B and the 12B's
+encoder-free path). Preprocessing (tokenizer, image processor, feature extractor)
+stays in canonical HF tooling; the oracle consumes their outputs.
 
 - **Pure IEEE f64 end to end.** BF16 checkpoint weights are converted exactly
   (bf16 ⊂ f64); every intermediate — norms, RoPE tables, attention softmax,
@@ -42,6 +47,14 @@ make          # g++ -std=c++20 -O3 -march=native -ffp-contract=off -fopenmp
 # resolve ids from a file; dump per-layer hidden states; pin threads
 ./gemma4-oracle --model google/gemma-4-31B-it --ids out/ids.txt \
     --out out/run2 --dump-hidden --threads 32
+```
+
+```sh
+# MTP drafting oracle: backbone prefill + N greedy draft steps via the -assistant
+# model (all-KV-shared MTP head). Writes out/run3/mtp/{logits.bin [N,V], meta.json
+# with draft_tokens} alongside the usual backbone dumps.
+./gemma4-oracle --model google/gemma-4-31B-it --mtp google/gemma-4-31B-it-assistant \
+    --ids out/ids.txt --out out/run3 --draft 8
 ```
 
 `--model` accepts a snapshot directory or a repo id resolved through the local

@@ -17,6 +17,9 @@
 
 #include "gemma4.hpp"
 #include "hf.hpp"
+#include "mtp.hpp"
+#include "vision.hpp"
+#include "audio.hpp"
 
 namespace
 {
@@ -75,9 +78,10 @@ namespace
 
 int main(int argc, char **argv)
 {
-    std::string model, ids_spec, out_dir, revision = "main";
+    std::string model, ids_spec, out_dir, revision = "main", mtp_repo, mm_dir, audio_dir;
     bool dump_hidden = false, hf_f32_compat = false;
     int threads = 0, topk = 5;
+    int64_t n_draft = 8;
     for (int i = 1; i < argc; ++i)
     {
         std::string a = argv[i];
@@ -102,6 +106,14 @@ int main(int argc, char **argv)
             dump_hidden = true;
         else if (a == "--hf-f32-compat")
             hf_f32_compat = true;
+        else if (a == "--mtp")
+            mtp_repo = next();
+        else if (a == "--mm-inputs")
+            mm_dir = next();
+        else if (a == "--audio-inputs")
+            audio_dir = next();
+        else if (a == "--draft")
+            n_draft = atoll(next().c_str());
         else if (a == "--threads")
             threads = atoi(next().c_str());
         else if (a == "--top")
@@ -148,8 +160,115 @@ int main(int argc, char **argv)
         gemma4::ForwardOptions fopt;
         fopt.hooks = dump_hidden ? &hooks : nullptr;
         fopt.hf_f32_compat = hf_f32_compat;
+        gemma4::MtpCapture cap;
+        if (!mtp_repo.empty())
+            fopt.mtp_capture = &cap;
+
+        // multimodal inputs: processor dumps (pixel_values f32, positions i64, types)
+        std::vector<double> soft;
+        std::vector<int> mm_types;
+        if (!mm_dir.empty())
+        {
+            auto meta = minijson::parse(hf::read_file(mm_dir + "/meta.json"));
+            gemma4::VisionConfig vcfg = gemma4::parse_vision_config(*mf.config, cfg.hidden_size);
+            gemma4::VisionWeights vw = gemma4::bind_vision_weights(mf, vcfg);
+            const auto &types = meta->at("mm_token_type_ids");
+            for (size_t i = 0; i < types.size(); ++i)
+                mm_types.push_back(int(types[i].as_int()));
+            const auto &imgs = meta->at("images");
+            std::ifstream pv(mm_dir + "/pixel_values.bin", std::ios::binary);
+            std::ifstream pp(mm_dir + "/image_position_ids.bin", std::ios::binary);
+            if (!pv || !pp)
+                throw std::runtime_error("missing pixel_values.bin / image_position_ids.bin");
+            for (size_t im = 0; im < imgs.size(); ++im)
+            {
+                const int64_t P = imgs[im].at("n_patches").as_int();
+                const int64_t pd = imgs[im].at("patch_dim").as_int();
+                std::vector<float> raw(size_t(P * pd));
+                pv.read(reinterpret_cast<char *>(raw.data()), std::streamsize(raw.size() * 4));
+                std::vector<double> pixels(raw.begin(), raw.end());
+                std::vector<int64_t> pos(size_t(P * 2));
+                pp.read(reinterpret_cast<char *>(pos.data()), std::streamsize(pos.size() * 8));
+                if (!pv || !pp)
+                    throw std::runtime_error("short read on mm inputs");
+                std::vector<double> s1;
+                int64_t n1 = 0;
+                gemma4::vision_forward(vcfg, vw, pixels, pos, P, s1, n1, hf_f32_compat);
+                soft.insert(soft.end(), s1.begin(), s1.end());
+                fprintf(stderr, "image %zu: %lld patches -> %lld soft tokens\n", im,
+                        (long long)P, (long long)n1);
+            }
+            fopt.mm_soft = &soft;
+            fopt.mm_types = &mm_types;
+        }
+
+        std::vector<double> audio_soft;
+        std::vector<int> audio_types;
+        if (!audio_dir.empty())
+        {
+            auto ameta = minijson::parse(hf::read_file(audio_dir + "/meta.json"));
+            gemma4::AudioConfig acfg2 = gemma4::parse_audio_config(*mf.config, cfg.hidden_size);
+            gemma4::AudioWeights aw2 = gemma4::bind_audio_weights(mf, acfg2);
+            const auto &types = ameta->at("mm_token_type_ids");
+            audio_types.clear();
+            for (size_t i = 0; i < types.size(); ++i)
+                audio_types.push_back(int(types[i].as_int()));
+            const auto &clips = ameta->at("audios");
+            std::ifstream fin(audio_dir + "/input_features.bin", std::ios::binary);
+            if (!fin)
+                throw std::runtime_error("missing input_features.bin");
+            for (size_t ci = 0; ci < clips.size(); ++ci)
+            {
+                const int64_t F = clips[ci].at("frames").as_int();
+                const int64_t mel = clips[ci].at("dim").as_int();
+                const int64_t valid = clips[ci].at("valid_frames").as_int();
+                std::vector<float> raw(size_t(F * mel));
+                fin.read(reinterpret_cast<char *>(raw.data()), std::streamsize(raw.size() * 4));
+                if (!fin)
+                    throw std::runtime_error("short read on input_features.bin");
+                std::vector<double> feats(raw.begin(), raw.end());
+                std::vector<double> s1;
+                int64_t n1 = 0;
+                gemma4::audio_forward(acfg2, aw2, feats, F, mel, valid, s1, n1, hf_f32_compat);
+                audio_soft.insert(audio_soft.end(), s1.begin(), s1.end());
+                fprintf(stderr, "audio %zu: %lld frames (%lld valid) -> %lld soft tokens\n", ci,
+                        (long long)F, (long long)valid, (long long)n1);
+            }
+            fopt.audio_soft = &audio_soft;
+            if (!fopt.mm_types)
+                fopt.mm_types = &audio_types;
+        }
+
         std::vector<double> logits = gemma4::forward(cfg, w, mf, ids, fopt);
         auto t2 = std::chrono::steady_clock::now();
+
+        if (!mtp_repo.empty())
+        {
+            hf::ModelFiles amf(hf::resolve_model(mtp_repo, "main"));
+            gemma4::AssistantConfig acfg = gemma4::parse_assistant_config(*amf.config);
+            gemma4::AssistantWeights aw = gemma4::bind_assistant_weights(amf, acfg);
+            gemma4::MtpResult mtp =
+                gemma4::mtp_draft(cfg, w, acfg, aw, cap, ids.back(), n_draft, hf_f32_compat);
+            std::string mdir = out_dir + "/mtp";
+            if (system(("mkdir -p '" + mdir + "'").c_str()) != 0)
+                throw std::runtime_error("cannot create " + mdir);
+            write_bin(mdir + "/logits.bin", mtp.logits.data(), mtp.logits.size());
+            std::ostringstream mm;
+            mm << "{\n \"kind\": \"cpp_oracle_mtp\",\n \"assistant\": \"" << mtp_repo
+               << "\",\n \"ids\": [";
+            for (size_t i = 0; i < ids.size(); ++i)
+                mm << (i ? "," : "") << ids[i];
+            mm << "],\n \"T\": " << n_draft << ",\n \"V\": " << acfg.text.vocab_size
+               << ",\n \"draft_tokens\": [";
+            for (size_t i = 0; i < mtp.tokens.size(); ++i)
+                mm << (i ? "," : "") << mtp.tokens[i];
+            mm << "],\n \"n_hidden\": 0\n}\n";
+            std::ofstream(mdir + "/meta.json") << mm.str();
+            printf("mtp drafted tokens:");
+            for (int64_t t : mtp.tokens)
+                printf(" %lld", (long long)t);
+            printf("\n");
+        }
 
         const int64_t T = int64_t(ids.size()), V = cfg.vocab_size;
         write_bin(out_dir + "/logits.bin", logits.data(), size_t(T * V));

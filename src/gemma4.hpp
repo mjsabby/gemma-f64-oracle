@@ -42,6 +42,9 @@ namespace gemma4
         int64_t global_head_dim = 0;            // 0 → layers fall back to head_dim
         int64_t intermediate_size = 0, sliding_window = 0, max_position_embeddings = 0;
         double rms_norm_eps = 1e-6;
+        int64_t pad_token_id = 0;
+        std::string use_bidirectional_attention; // "", "vision", or "all"
+        bool unified_arch = false;               // model_type gemma4_unified (Gemma3-style mm masks)
         bool attention_k_eq_v = false;
         bool tie_word_embeddings = true;
         double final_logit_softcapping = 0.0; // 0 → disabled
@@ -147,6 +150,13 @@ namespace gemma4
         c.sliding_window = geti("sliding_window", 0, true);
         c.max_position_embeddings = geti("max_position_embeddings", 1 << 20);
         c.rms_norm_eps = tc.opt("rms_norm_eps") ? tc.opt("rms_norm_eps")->as_double() : 1e-6;
+        c.pad_token_id = geti("pad_token_id", 0);
+        if (const auto *v = tc.opt("use_bidirectional_attention"))
+            c.use_bidirectional_attention = v->as_str();
+        if (const auto *mt = root.opt("model_type"))
+            c.unified_arch = (mt->as_str() == "gemma4_unified");
+        else if (const auto *mt2 = tc.opt("model_type"))
+            c.unified_arch = (mt2->as_str() == "gemma4_unified_text");
         c.attention_k_eq_v = tc.opt("attention_k_eq_v") && tc.opt("attention_k_eq_v")->as_bool();
         if (const auto *v = tc.opt("final_logit_softcapping"))
             c.final_logit_softcapping = v->as_double();
@@ -767,6 +777,17 @@ namespace gemma4
         virtual ~ForwardHooks() = default;
     };
 
+    // What an MTP assistant needs from the backbone prefill: the full-length
+    // post-norm post-rope K/V of the last layer of each layer type
+    // (store_full_length_kv, L1207-1210) and the final-normed hidden state of the
+    // last position (hidden_states[-1][:, -1]).
+    struct MtpCapture
+    {
+        std::map<std::string, std::pair<std::vector<double>, std::vector<double>>> shared_kv;
+        std::vector<double> final_hidden_last;
+        int64_t kv_len = 0;
+    };
+
     struct ForwardOptions
     {
         ForwardHooks *hooks = nullptr;
@@ -774,6 +795,12 @@ namespace gemma4
         // tables, attention softmax) instead of pure f64. Matches stock HF-f64 within
         // f32 library/reduction noise; everything else stays f64. Default: pure f64.
         bool hf_f32_compat = false;
+        MtpCapture *mtp_capture = nullptr;
+        // multimodal: soft tokens (row-major [n_soft, H]) scattered over positions
+        // whose mm token type is 1|2 (image/video), in order (L2319-2351)
+        const std::vector<double> *mm_soft = nullptr;
+        const std::vector<int> *mm_types = nullptr;      // [T]; 0 text, 1 image, 2 video, 3 audio
+        const std::vector<double> *audio_soft = nullptr; // scattered at type-3 positions
     };
 
     inline std::vector<double> forward(const Config &c, Weights &w, hf::ModelFiles & /*mf*/,
@@ -801,11 +828,81 @@ namespace gemma4
         // 1. scaled embedding (L1465-1476, L1607-1610); exact f64 sqrt (execution-dtype semantics)
         const double embed_scale = std::sqrt(double(H));
         std::vector<double> h(size_t(T * H));
+        // multimodal: image/video positions embed as PAD (L2323-2327) and are then
+        // overwritten by the soft tokens (masked_scatter, L2349); the PAD-substituted
+        // ids also drive the PLE token component (L2329-2333)
+        std::vector<int64_t> llm_ids = ids;
+        std::vector<int64_t> block_id(static_cast<size_t>(T), -1);
+        std::vector<int64_t> block_end_of(static_cast<size_t>(T), 0);
+        std::vector<int64_t> block_start_of(static_cast<size_t>(T), 0);
+        if (opt.mm_types)
+        {
+            if (int64_t(opt.mm_types->size()) != T)
+                throw std::runtime_error("mm_types length mismatch");
+            int64_t grp = -1;
+            bool prev_vis = false;
+            for (int64_t t = 0; t < T; ++t)
+            {
+                const int ty = (*opt.mm_types)[size_t(t)];
+                const bool vis = (ty == 1 || ty == 2);
+                if (vis)
+                {
+                    if (!prev_vis)
+                        ++grp;
+                    block_id[size_t(t)] = grp;
+                }
+                if (vis || ty == 3) // audio positions also embed as PAD (L2325-2327)
+                    llm_ids[size_t(t)] = c.pad_token_id;
+                prev_vis = vis;
+            }
+            for (int64_t t = T - 1; t >= 0; --t) // block end per position, for the mask
+                block_end_of[size_t(t)] = (block_id[size_t(t)] >= 0 && t + 1 < T &&
+                                           block_id[size_t(t + 1)] == block_id[size_t(t)])
+                                              ? block_end_of[size_t(t + 1)]
+                                              : t;
+            for (int64_t t = 0; t < T; ++t) // block start per position
+                block_start_of[size_t(t)] = (block_id[size_t(t)] >= 0 && t > 0 &&
+                                             block_id[size_t(t - 1)] == block_id[size_t(t)])
+                                                ? block_start_of[size_t(t - 1)]
+                                                : t;
+        }
         for (int64_t t = 0; t < T; ++t)
         {
-            st::to_f64(*w.embed, ids[size_t(t)] * H, H, &h[size_t(t * H)]);
+            st::to_f64(*w.embed, llm_ids[size_t(t)] * H, H, &h[size_t(t * H)]);
             for (int64_t j = 0; j < H; ++j)
                 h[size_t(t * H + j)] *= embed_scale;
+        }
+        if (opt.mm_soft)
+        {
+            const int64_t n_soft = int64_t(opt.mm_soft->size()) / H;
+            int64_t s = 0;
+            for (int64_t t = 0; t < T; ++t)
+                if (block_id[size_t(t)] >= 0)
+                {
+                    if (s >= n_soft)
+                        throw std::runtime_error("fewer soft tokens than image positions");
+                    std::copy(opt.mm_soft->begin() + s * H, opt.mm_soft->begin() + (s + 1) * H,
+                              h.begin() + t * H);
+                    ++s;
+                }
+            if (s != n_soft)
+                throw std::runtime_error("soft token count != image positions");
+        }
+        if (opt.audio_soft)
+        {
+            const int64_t n_soft = int64_t(opt.audio_soft->size()) / H;
+            int64_t s = 0;
+            for (int64_t t = 0; t < T; ++t)
+                if (opt.mm_types && (*opt.mm_types)[size_t(t)] == 3)
+                {
+                    if (s >= n_soft)
+                        throw std::runtime_error("fewer audio soft tokens than audio positions");
+                    std::copy(opt.audio_soft->begin() + s * H,
+                              opt.audio_soft->begin() + (s + 1) * H, h.begin() + t * H);
+                    ++s;
+                }
+            if (s != n_soft)
+                throw std::runtime_error("audio soft token count != audio positions");
         }
         if (hooks)
             hooks->on_hidden(0, h.data(), H);
@@ -815,7 +912,7 @@ namespace gemma4
         std::vector<double> ple;
         if (P > 0)
         {
-            for (int64_t id : ids)
+            for (int64_t id : llm_ids)
                 if (id >= c.vocab_size_per_layer_input)
                     throw std::runtime_error("token id out of PLE vocab range");
             ple.resize(size_t(T * L * P));
@@ -823,7 +920,7 @@ namespace gemma4
 #pragma omp parallel for schedule(static)
             for (int64_t t = 0; t < T; ++t)
             {
-                st::to_f64(*w.embed_per_layer, ids[size_t(t)] * L * P, L * P, &ple[size_t(t * L * P)]);
+                st::to_f64(*w.embed_per_layer, llm_ids[size_t(t)] * L * P, L * P, &ple[size_t(t * L * P)]);
                 for (int64_t j = 0; j < L * P; ++j)
                     ple[size_t(t * L * P + j)] *= token_scale;
             }
@@ -848,6 +945,10 @@ namespace gemma4
         for (int64_t i = c.first_kv_shared(); i < L && i >= 0; ++i)
             if (!kv_store.count(c.layer_types[size_t(i)]))
                 kv_store[c.layer_types[size_t(i)]] = c.kv_store_layer(c.layer_types[size_t(i)]);
+        if (opt.mtp_capture) // MTP: store the last layer of every type present
+            for (const auto &lt : c.layer_types)
+                if (!kv_store.count(lt))
+                    kv_store[lt] = c.kv_store_layer(lt);
 
         // scratch buffers sized for the largest layer type
         int64_t maxD = 0, maxKV = 0, maxI = 0;
@@ -953,9 +1054,33 @@ namespace gemma4
 #endif
                     const int64_t g = hh / groups;
                     const int64_t lo = sliding ? std::max<int64_t>(0, tq - c.sliding_window + 1) : 0;
+                    // sliding layers with mm inputs: AND(window, OR(causal, same image
+                    // block)) reduces to the contiguous range [lo, max(tq, block_end)]
+                    // (create_masks_for_vision_model, L2152-2158); full layers stay causal
+                    // multimodal ranges ("vision" mode only):
+                    //  gemma4 (create_masks_for_vision_model): full = causal;
+                    //    sliding = AND(window, OR(causal, block)) -> [lo, max(tq, be)]
+                    //  gemma4_unified (block_sequence_ids through create_masks_for_
+                    //    generate, Gemma3-style): block OR'd UNwindowed on BOTH types
+                    //    -> full [0, max(tq, be)]; sliding [min(lo, bs), max(tq, be)]
+                    int64_t lo2 = lo, hi = tq;
+                    if (opt.mm_types && c.use_bidirectional_attention == "vision" &&
+                        block_id[size_t(tq)] >= 0)
+                    {
+                        if (c.unified_arch)
+                        {
+                            hi = std::max(tq, block_end_of[size_t(tq)]);
+                            if (sliding)
+                                lo2 = std::min(lo, block_start_of[size_t(tq)]);
+                        }
+                        else if (sliding)
+                        {
+                            hi = std::max(tq, block_end_of[size_t(tq)]);
+                        }
+                    }
                     const double *q = &Q[size_t((tq * nq + hh) * D)];
                     double mx = -HUGE_VAL;
-                    for (int64_t tk = lo; tk <= tq; ++tk)
+                    for (int64_t tk = lo2; tk <= hi; ++tk)
                     {
                         const double *k = &Kp[size_t((tk * nkv + g) * D)];
                         double a0 = 0, a1 = 0, a2 = 0, a3 = 0;
@@ -976,33 +1101,33 @@ namespace gemma4
                         // stock HF: softmax(dtype=float32) — scores cast to f32 first
                         // (L854); max/sub/exp/sum/div in f32, probs upcast to f64
                         float m32 = -HUGE_VALF;
-                        for (int64_t tk = lo; tk <= tq; ++tk)
+                        for (int64_t tk = lo2; tk <= hi; ++tk)
                             m32 = std::max(m32, float(scores[tk]));
                         float sum32 = 0;
-                        for (int64_t tk = lo; tk <= tq; ++tk)
+                        for (int64_t tk = lo2; tk <= hi; ++tk)
                         {
                             float e = float(fmath::exp(double(float(scores[tk]) - m32)));
                             scores[tk] = e;
                             sum32 += e;
                         }
-                        for (int64_t tk = lo; tk <= tq; ++tk)
+                        for (int64_t tk = lo2; tk <= hi; ++tk)
                             scores[tk] = double(float(scores[tk]) / sum32);
                     }
                     else
                     {
                         double sum = 0;
-                        for (int64_t tk = lo; tk <= tq; ++tk)
+                        for (int64_t tk = lo2; tk <= hi; ++tk)
                         {
                             scores[tk] = fmath::exp(scores[tk] - mx);
                             sum += scores[tk];
                         }
-                        for (int64_t tk = lo; tk <= tq; ++tk)
+                        for (int64_t tk = lo2; tk <= hi; ++tk)
                             scores[tk] = scores[tk] / sum;
                     }
                     double *o = &O[size_t((tq * nq + hh) * D)];
                     for (int64_t d = 0; d < D; ++d)
                         o[d] = 0.0;
-                    for (int64_t tk = lo; tk <= tq; ++tk)
+                    for (int64_t tk = lo2; tk <= hi; ++tk)
                     {
                         const double p = scores[tk];
                         const double *v = &Vp[size_t((tk * nkv + g) * D)];
@@ -1078,6 +1203,13 @@ namespace gemma4
         rmsnorm_rows(h.data(), fnw.data(), c.rms_norm_eps, h.data(), T, H, compat);
         if (hooks)
             hooks->on_hidden(L, h.data(), H);
+
+        if (opt.mtp_capture)
+        {
+            opt.mtp_capture->shared_kv = std::move(shared_kv);
+            opt.mtp_capture->final_hidden_last.assign(h.begin() + (T - 1) * H, h.begin() + T * H);
+            opt.mtp_capture->kv_len = T;
+        }
 
         std::vector<double> logits(size_t(T * V));
         gemm(w.lm_head ? *w.lm_head : *w.embed, h.data(), logits.data(), T, H, V);

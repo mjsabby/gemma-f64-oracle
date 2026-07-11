@@ -168,6 +168,126 @@ attention uses `>= 0` in the chained comparison).
   can flip expert selection on near-ties, so quirk-floor comparisons on MoE models
   may show isolated position outliers; the patched-f64 gate is immune.
 
+## MTP assistant models (`-assistant`, multi-token prediction drafting)
+
+Reference: `models/gemma4_assistant/modeling_gemma4_assistant.py` (+ a pure re-parented
+subclass in `gemma4_unified_assistant` for the 12B) and the MTP candidate generator in
+`generation/candidate_generator.py` (~L1240-1420). All five assistants share one shape:
+4 layers `[s,s,s,full]`, **all KV-shared** (`num_kv_shared_layers = num_hidden_layers`,
+so no k/v projections anywhere), no logit softcap, tied `lm_head` to the assistant's own
+`embed_tokens` (used only as an output matrix — the assistant never embeds ids).
+Checkpoint prefix `model.`, plus top-level `pre_projection.weight [Ha, 2·Hb]` and
+`post_projection.weight [Hb, Ha]` (Ha = assistant hidden, Hb = backbone hidden).
+
+Draft step (q_len = 1 always; position CONSTANT = last-prompt-position; greedy):
+1. Backbone prefill returns (a) `shared_kv_states`: full-length post-norm post-rope K/V
+   of the **last layer of each layer type** (`store_full_length_kv`, L1207-1210 —
+   with no shared layers, "prev" is the whole stack) and (b) `hidden_states[-1]` at the
+   last validated position (post-final-norm).
+2. `inputs_embeds = cat([target_embed(last_token) — the backbone's **scaled** embedding
+   (√Hb), backbone/assistant hidden], dim=-1)` → `pre_projection` → assistant stack.
+3. Assistant attention: Q from its own `q_proj`+`q_norm`+rope (at the constant
+   position); K/V are the backbone's stored states. Masks are **bidirectional**:
+   full_attention → all S keys; sliding → `abs(q−kv) ≤ W` built position-invariantly
+   then **flipped on the kv axis** → the last `min(W+1, S)` keys (note: W+1 keys,
+   inclusive overlay — vs the causal sliding mask's W).
+4. Final norm → `post_projection` → next step's hidden half; logits:
+   - plain: `lm_head(h)` (31B/12B/26B assistants), or
+   - `use_ordered_embeddings` (E2B/E4B): clustered head — `centroids [2048, Ha]` scores
+     → top-32 clusters; `token_ordering [V] (I64)` is a vocab permutation partitioned
+     into 2048×128 clusters; true logits `h·emb[id]` computed only for the 32×128
+     selected token ids; every other vocab slot = `min(selected) − 1.0`
+     (data-dependent fill), scattered by token id.
+5. `next_token = argmax(logits)`; the hidden half of the next concat is the assistant's
+   `post_projection` output (NOT a backbone re-run) — drafting is autoregressive in the
+   assistant only.
+
+Verification note: draft tokens are discrete argmax decisions; near-ties could diverge
+between implementations, so gates compare per-step logits and tokens jointly.
+
+## Vision path (spec; implementation in progress)
+
+Oracle input contract (like token ids for text): the outputs of the HF processor —
+`input_ids` (with `<boi>`/`<image>×N/`<eoi>`), `mm_token_type_ids`, patchified
+`pixel_values [num_patches, 3·patch²]` (f32), `image_position_ids [num_patches, 2]`
+(x,y; padding = (−1,−1)). Preprocessing (resize/patchify) stays in the canonical HF
+processor; the oracle computes everything downstream in f64.
+
+**gemma4 tower** (31B/E2B/E4B/26B; L579-1071, L2017-2082):
+1. `x = 2·(pixel_values − 0.5)` (scaling in model code) → `input_proj` (Linear
+   3·patch²→Hv, no bias) + 2D learned position embeddings: x-table + y-table lookup
+   from `position_embedding_table [2, 10240, Hv]`, padding rows zeroed.
+2. Encoder: N bidirectional layers (mask = padding only), sandwich norms, q/k/v norms
+   (v_norm unscaled), scaling 1.0, ClippableLinear wrappers (clipping disabled in all
+   these configs → plain linear, weights at `….linear.weight`). 2D RoPE: per-axis
+   `inv_freq = θ^(−2j/spatial_dim)`, spatial_dim = head_dim/2, θ=100; per-axis
+   cos/sin concatenated; `apply_multidimensional_rope` splits head_dim into 2 halves
+   and applies standard rope per axis.
+3. Pooler: zero padding rows; average k×k patch grids (k = pooling_kernel_size;
+   `kernel_idx = ⌊x/k⌋ + ⌊(max_x+1)/k⌋·⌊y/k⌋`, one-hot/k² — **f32-forced matmul and
+   √Hv scaling: 5th cast site** for the pure patch); strip padding cells;
+   `standardize`: `(h − std_bias)·std_scale` (persistent buffers) when enabled.
+4. `embed_vision` (Gemma4MultimodalEmbedder): RMSNorm-no-scale → Linear(Hv→H_text).
+5. Merge: image-token positions embed as PAD then `masked_scatter` with the soft
+   tokens (L2323-2351). Soft tokens per image = num_patches / k².
+
+**gemma4_unified (12B)** — encoder-free `Gemma4UnifiedVisionEmbedder` (L783-846):
+`LN₁ → Dense(+bias) → LN₂ → + factorized posemb (table [size, 2, D], x/y rows summed,
+padding zeroed) → LN₃ → RMSNorm-no-scale → Linear`; padding patches stripped after.
+Introduces nn.LayerNorm (mean-subtract + bias) and biased Linear to the oracle.
+
+**Text masks for multimodal prompts** — three regimes, all verified:
+- `use_bidirectional_attention: None` (E2B/E4B): **plain causal/sliding masks even
+  with images** (Gemma4Model L2411-2422 falls through to create_masks_for_generate
+  without block ids).
+- `"vision"` on gemma4 (31B/26B; create_masks_for_vision_model L2112-2164):
+  full-attention layers stay **pure causal**; sliding layers get
+  `AND(window, OR(causal, same-block))` → contiguous range `[lo, max(q, block_end)]`.
+- `"vision"` on gemma4_unified (12B): Gemma3-style — `block_sequence_ids` is passed
+  through create_masks_for_generate into **both** layer types and OR'd **unwindowed**
+  (masking_utils L997-1003): full → `[0, max(q, block_end)]`; sliding →
+  `[min(lo, block_start), max(q, block_end)]` (a block wider than the window remains
+  fully visible to its own queries).
+`block_sequence_ids` come from `mm_token_type_ids` (vision runs = groups 0,1,…;
+text = −1). Positions stay `arange`.
+
+## Audio path
+
+Input contract: the HF feature extractor's outputs — `input_features`
+[frames, 128 mel] (f32) + `input_features_mask`; audio token positions have
+`mm_token_type_ids == 3` (audio never joins vision mask blocks; text masks stay
+causal for audio spans; audio positions embed as PAD before scatter, like images).
+
+**gemma4 conformer** (E2B/E4B; `Gemma4AudioModel`, L218-580 + L1931-2014; hidden
+1024, 12 layers, 8 heads, silu, ALL linears clip-bounded):
+1. SSCP: 2 × (Conv2d 3×3 stride 2 pad 1 no-bias → LayerNorm over channels, weight
+   only (bias=False), eps=1e-6 → ReLU) on [1, T, 128]; frame mask halved per layer
+   (`mask[:, ::2]`); flatten (C=32 × mel/4=32) → Linear(1024, no bias).
+2. Per layer: `ffw1 → r=· → clamp(±1e10) → norm_pre_attn → attn → clamp →
+   norm_post_attn → +=r → lconv → ffw2 → clamp → norm_out`.
+   - FFW (half-residual): `clamp → RMSNorm → ClipLin(h→4h) → silu → ClipLin(4h→h)
+     → clamp → RMSNorm → ×0.5 → +residual`.
+   - LightConv: `RMSNorm → ClipLin(h→2h) → GLU → depthwise causal Conv1d(k=5,
+     no bias, left-pad 4) → clamp → RMSNorm → silu → ClipLin(h→h) → +residual`.
+   - Attention (chunked local, Transformer-XL relative bias; L249-354): q,k,v via
+     ClipLin then **f32-forced** (patch site); `q ×= d^-0.5/ln2 × softplus(
+     per_dim_scale)`; `k ×= ln(1+e)/ln2`. The blocked form (chunk 12, context 24,
+     `_rel_shift`) is exactly equivalent to the direct form the oracle implements:
+     for query frame q, keys kv ∈ [q−11, q] (left horizon 12 incl. self, right 0),
+     `score = q·k + q·relkey[dist]`, dist = q−kv (rel keys = relative_k_proj of the
+     13-position sin|cos encoding, position values 12..0 at rows 0..12; the
+     `_rel_shift` zero-padding lands only on masked slots — verified by index
+     algebra). Then `50·tanh(score/50)` → invalid slots −1e9 → f32 softmax → ·v →
+     `post` ClipLin. Sinusoidal encoding: `inv_timescales = exp(arange(h/2) ·
+     −ln(10000)/(h/2−1))` (f32 buffer in stock — patch site), emb = [sin|cos].
+3. `output_proj` (Linear **with bias** → 1536) → valid frames kept (subsampled
+   mask) → `embed_audio` (RMSNorm-no-scale, eps=audio 1e-6 → Linear→H_text) →
+   scattered at the type-3 positions. Soft tokens per clip = ceil(ceil(F/2)/2).
+
+**gemma4_unified (12B)**: encoder-free — `embed_audio` (RMSNorm-no-scale → Linear)
+applied directly to raw 640-sample waveform frames from its processor; valid frames
+scattered the same way.
+
 ## Numerics policy (oracle)
 
 The oracle is **pure IEEE f64 end to end**: BF16 weights are converted exactly (bf16 ⊂ f64),

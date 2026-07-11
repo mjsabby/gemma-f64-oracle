@@ -143,6 +143,124 @@ for KV-shared layers; HF ignores them (`_keys_to_ignore_on_load_unexpected`), an
 the oracle binds strictly by config. The reference must also force
 `experts_implementation="eager"` in f64 (grouped-mm MoE backends reject Double).
 
+### MTP assistant gates (`-assistant` drafting heads)
+
+The MTP pipeline (ARCHITECTURE.md "MTP assistant models") was verified end to end:
+backbone prefill capturing `shared_kv_states` (full-length K/V of the last layer per
+type) + last-position final-normed hidden, then 8 greedy draft steps mirroring HF's
+MTP candidate generator (concat [scaled backbone embed of last token; hidden] →
+pre_projection → all-KV-shared assistant stack at the constant position with
+bidirectional masks (sliding = last W+1 keys via the flip) → post_projection feedback
++ logits, no softcap). Tiny gates first: plain head 2.2e-13, `use_ordered_embeddings`
+clustered head 1.2e-13, tokens identical. Real assistants (per-step draft logits vs
+patched HF-f64; all 8 drafted tokens identical in every row):
+
+| backbone + assistant | head | max abs | tokens |
+|---|---|---|---|
+| 31B-it + 31B-it-assistant | plain | 2.4e-13 | 8/8 |
+| 12B + 12B-it-assistant (unified classes) | plain | 3.9e-13 | 8/8 |
+| 26B-A4B + 26B-A4B-it-assistant (MoE backbone) | plain | 2.7e-13 | 8/8 |
+| E2B + E2B-it-assistant (KV-shared backbone) | ordered | 6.0e-13 | 8/8 |
+| E4B + E4B-it-assistant | ordered | 2.1e-13 | 8/8 |
+
+The ordered-head agreement at 1e-13 also certifies the data-dependent fill value
+(min(selected)−1) and the centroid top-k selection matched exactly. MTP output is
+bitwise deterministic across thread counts (tiny + E2B checked). All five pairs were
+re-verified against the proper `-it` backbones once downloaded (2.1e-13 … 2.4e-13,
+tokens identical), superseding the earlier base-backbone runs. Draft tokens are
+discrete argmax decisions: implementations with different rounding can legitimately
+diverge on near-ties, so referee comparisons should check per-step logits and tokens
+jointly.
+
+**Acceptance / throughput** (not an oracle property — measured with HF bf16, greedy,
+`generate(assistant_model=…)`, this 9950X CPU; `py/accept_rate.py`; 48 new tokens,
+31B 32; k = assistant's `num_assistant_tokens`):
+
+Three prompts × 64 new tokens each (31B: 32). "per-step p" = probability the next
+drafted token survives verification given the previous ones did — the depth-invariant
+statistic (raw matched/drafted punishes deep drafting mechanically):
+
+| pair | k/round | per-step p | accepted/round | tokens/backbone-call | base tok/s | MTP tok/s | speedup |
+|---|---|---|---|---|---|---|---|
+| E2B-it | 5.8 | 49.2% | 0.94 | 1.94 | 10.31 | 16.27 | 1.58× |
+| E4B-it | 5.7 | 55.2% | 1.15 | 2.15 | 5.12 | 9.70 | 1.90× |
+| 12B-it | 16.7 | 62.4% | 1.63 | 2.63 | 2.15 | 3.19 | 1.49× |
+| 12B-it (k=6) | 5.8 | 63.2% | 1.60 | 2.60 | 2.13 | 4.36 | 2.05× |
+| 26B-A4B-it | 5.8 | 73.9% | 2.38 | 3.38 | 4.86 | 7.16 | 1.47× |
+| 31B-it | 5.5 | 67.4% | 1.82 | 2.82 | 0.86 | 2.02 | 2.36× |
+
+Losslessness: assisted greedy output was token-identical to plain greedy except on
+**exact bf16 ties** — root-caused on E4B prompt 2: at the divergence position both
+candidate tokens have literally the same bf16 logit (gap 0.0000); different batch
+shapes (k+1-token verification forward vs 1-token decode) legitimately resolve the
+tie differently. Quality-neutral by construction; vanishes at f64. Caveats: three
+prompts, short generations, CPU eager HF — acceptance is the portable number;
+speedups are indicative for this box, not for an optimized runtime (the 12B default
+k≈18 wastes draft compute on CPU; k=6 recovers 2.05×).
+
+### Vision gates
+
+Oracle input contract: the HF processor's outputs (patchified `pixel_values`,
+`image_position_ids`, `mm_token_type_ids`) — preprocessing stays canonical, like
+tokenization. Tiny gates first: `tiny_vision` (tower with **active** clipped-linear
+clamps + standardize + 2×2 pooler + blockwise masks) **2.8e-13**; `tiny_plevis`
+(PLE + vision + `use_bidirectional_attention: None` causal-only masks) **4.4e-12**;
+bitwise thread-count determinism. Real models, synthetic image through each model's
+own processor (T≈278 incl. 256 soft tokens):
+
+| model | max abs vs patched HF-f64 | argmax | notes |
+|---|---|---|---|
+| 31B-it | 3.0e-09 | 278/278 | soft tokens 1.3e-12; smooth growth = accumulation |
+| E2B-it | 1.7e-11 | 274/274 | live clip bounds; causal-only mm masks |
+| E4B-it | 1.1e-11 | 274/274 | |
+| 12B-it | 7.4e-08 (seed 7) / 5.3e-10 (seed 8) | 278/278 both | see sensitivity note |
+| 26B-A4B-it | 9.0e-11 | 278/278 | MoE + vision |
+
+Sensitivity note (12B, seed-7 image): per-layer diffs are e-12 until text layer 22,
+which amplifies ×484 in one step, then plateaus — with a different image the spike
+vanishes (smooth e-12→e-10). Data-dependent ill-conditioning (near-tied attention
+scores amplify the f64 floor), not structure: soft tokens agree at 4.3e-13 and
+argmax/top-20 are perfect in both runs. Expect isolated e-8-level outliers on
+multimodal prompts; per-layer dumps distinguish them from bugs in one look
+(smooth-vs-jump, seed-dependence).
+
+Bugs the vision gates caught in the oracle before sign-off (all fixed + regated):
+a 2D-rope table overflow (ASan), stale-binary Makefile deps, applying blockwise
+masks to `use_bidirectional_attention: None` models (E2B/E4B logits were off by 33
+until gated), and the gemma4_unified Gemma3-style mask regime + checkpoint renames
+(12B off by 39 until both were mirrored).
+
+### Audio gates
+
+Input contract: the HF feature extractor's outputs (`input_features` [frames, 128 mel]
+f32 + valid-frame count); audio positions are `mm_token_type_ids == 3` (PAD-embedded,
+causal masks, scattered like image soft tokens). The conformer's chunked
+relative-position attention is implemented in its equivalent direct form
+(window [q−11, q], `score = q·k + q·relkey[dist]` — equivalence to the blocked
+`_rel_shift` form proven by index algebra and confirmed at 0.0 diff against HF's
+blocked implementation on identical inputs). Tiny conformer gate (2 layers,
+active clip bounds, 18/20 valid frames exercising the subsampled mask): **6.8e-14**,
+bitwise thread determinism. Real models (2 s synthetic waveform, ~50 soft tokens):
+
+| model | max abs vs patched HF-f64 | argmax |
+|---|---|---|
+| E2B-it (conformer) | 1.6e-11 | 67/67 |
+| E4B-it (conformer) | 4.8e-12 | 67/67 |
+| 12B-it (unified encoder-free) | 7.8e-11 | 71/71 |
+
+Two reference-harness pitfalls surfaced (both harness bugs — the oracle's conformer
+was exact throughout, SSCP 4e-17 / layers ≤6e-15 stage-for-stage):
+1. **HF eager-audio mask inversion (upstream quirk):** `Gemma4AudioModel` does
+   `masked_fill(attention_mask.logical_not(), −1e9)`, which expects a boolean mask;
+   under `attn_implementation="eager"` the mask creator returns a float 0/−inf mask
+   and `logical_not` inverts the semantics. The harness pins the audio tower's
+   sub-config to sdpa-style boolean masks; the oracle implements the intended
+   (boolean) semantics. Anyone running HF Gemma4 audio under eager + padding hits
+   this.
+2. Streamed-loader non-persistent buffers: `softcap` and `inv_timescales` are
+   garbage after `to_empty` and must be rebuilt (same class of issue as the text
+   rotary/embed_scale buffers).
+
 ### Environment and runtime
 
 transformers 5.13.0, torch 2.13.0+cu130 (CPU), Python 3.14.4 at `/home/muks/torch`;

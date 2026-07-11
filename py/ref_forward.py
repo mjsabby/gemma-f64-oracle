@@ -124,6 +124,117 @@ def apply_pure_f64_patches(text_config):
         attn_output = torch.matmul(attn_weights, value_states)
         return attn_output.transpose(1, 2).contiguous(), attn_weights
 
+    # (5) vision: pooler/standardize f32 lifts + f64 vision rope (L624-688, L707-783, L2076-2080)
+    def pool_pure(self, hidden_states, pixel_position_ids, length):
+        input_seq_len = hidden_states.shape[1]
+        k = int((input_seq_len // length) ** 0.5)
+        if k * k * length != input_seq_len:
+            raise ValueError("bad pooling ratio")
+        clamped = pixel_position_ids.clamp(min=0)
+        max_x = clamped[..., 0].max(dim=-1, keepdim=True)[0] + 1
+        kernel_idxs = torch.div(clamped, k, rounding_mode="floor")
+        kernel_idxs = kernel_idxs[..., 0] + (max_x // k) * kernel_idxs[..., 1]
+        weights = torch.nn.functional.one_hot(kernel_idxs.long(), length).to(hidden_states.dtype) / (k * k)
+        output = weights.transpose(1, 2) @ hidden_states
+        mask = torch.logical_not((weights == 0).all(dim=1))
+        return output, mask
+
+    def pooler_forward_pure(self, hidden_states, pixel_position_ids, padding_positions,
+                            output_length=None):
+        hidden_states = hidden_states.masked_fill(padding_positions.unsqueeze(-1), 0.0)
+        if hidden_states.shape[1] != output_length:
+            hidden_states, padding_positions = pool_pure(self, hidden_states,
+                                                         pixel_position_ids, output_length)
+        return hidden_states * self.root_hidden_size, padding_positions
+
+    MG.Gemma4VisionPooler.forward = pooler_forward_pure
+
+    def vision_model_forward_pure(self, pixel_values, pixel_position_ids, **kwargs):
+        from transformers.modeling_outputs import BaseModelOutputWithPast as _Out
+        pooling_kernel_size = self.config.pooling_kernel_size
+        output_length = pixel_values.shape[-2] // (pooling_kernel_size * pooling_kernel_size)
+        padding_positions = (pixel_position_ids == -1).all(dim=-1)
+        inputs_embeds = self.patch_embedder(pixel_values, pixel_position_ids, padding_positions)
+        output = self.encoder(inputs_embeds=inputs_embeds, attention_mask=~padding_positions,
+                              pixel_position_ids=pixel_position_ids, **kwargs)
+        hidden_states, pooler_mask = self.pooler(
+            hidden_states=output.last_hidden_state, pixel_position_ids=pixel_position_ids,
+            padding_positions=padding_positions, output_length=output_length)
+        hidden_states = hidden_states[pooler_mask]
+        if self.config.standardize:
+            hidden_states = (hidden_states - self.std_bias) * self.std_scale
+        return _Out(last_hidden_state=hidden_states)
+
+    MG.Gemma4VisionModel.forward = vision_model_forward_pure
+
+    def vision_rope_pure(self, x, position_ids):
+        dim = getattr(self.config, "head_dim", None) or \
+            self.config.hidden_size // self.config.num_attention_heads
+        spatial = dim // 2
+        theta = float(self.config.rope_parameters["rope_theta"])
+        inv = 1.0 / (theta ** (torch.arange(0, spatial, 2, dtype=torch.float64) / spatial))
+        inv = inv[None, :, None].expand(position_ids.shape[0], -1, 1)
+        all_cos, all_sin = [], []
+        for i in range(2):
+            pos = position_ids[:, :, i][:, None, :].to(torch.float64)
+            freqs = (inv @ pos).transpose(1, 2)
+            emb = torch.cat((freqs, freqs), dim=-1)
+            all_cos.append(emb.cos() * self.attention_scaling)
+            all_sin.append(emb.sin() * self.attention_scaling)
+        return (torch.cat(all_cos, dim=-1).to(x.dtype), torch.cat(all_sin, dim=-1).to(x.dtype))
+
+    MG.Gemma4VisionRotaryEmbedding.forward = vision_rope_pure
+
+    # (6) audio: dtype-preserving chunked attention + f64 rel-pos encoding
+    def audio_attn_pure(self, hidden_states, position_embeddings, attention_mask=None):
+        import torch.nn.functional as F
+        batch_size, seq_length, _ = hidden_states.shape
+        hidden_shape = (batch_size, seq_length, self.num_heads, self.head_dim)
+        query_states = self.q_proj(hidden_states).view(hidden_shape)
+        key_states = self.k_proj(hidden_states).view(hidden_shape)
+        value_states = self.v_proj(hidden_states).view(hidden_shape)
+        query_states = query_states * self.q_scale * F.softplus(self.per_dim_scale)
+        key_states = key_states * self.k_scale
+        query_states = self._convert_to_block(query_states)
+        key_states = self._extract_block_context(key_states)
+        value_states = self._extract_block_context(value_states)
+        num_blocks = query_states.shape[1]
+        relative_key_states = self.relative_k_proj(position_embeddings)
+        relative_key_states = relative_key_states.view(-1, self.num_heads, self.head_dim)
+        relative_key_states = relative_key_states.to(dtype=query_states.dtype)
+        queries = query_states.permute(0, 3, 1, 2, 4)
+        matrix_ac = queries @ key_states.permute(0, 3, 1, 4, 2)
+        queries_flat = queries.reshape(batch_size, self.num_heads, -1, self.head_dim)
+        matrix_bd = queries_flat @ relative_key_states.permute(1, 2, 0)
+        matrix_bd = matrix_bd.reshape(batch_size, self.num_heads, num_blocks, self.config.attention_chunk_size, -1)
+        matrix_bd = self._rel_shift(matrix_bd)
+        attn_weights = matrix_ac + matrix_bd
+        attn_weights = torch.tanh(attn_weights / self.softcap) * self.softcap
+        if attention_mask is not None:
+            attn_weights = attn_weights.masked_fill(
+                attention_mask.logical_not(), self.config.attention_invalid_logits_value)
+        attn_weights = F.softmax(attn_weights, dim=-1)
+        attn_output = attn_weights @ value_states.permute(0, 3, 1, 2, 4)
+        attn_output = attn_output.permute(0, 2, 3, 1, 4).reshape(
+            batch_size, num_blocks * self.config.attention_chunk_size, -1)
+        attn_output = attn_output[:, :seq_length].contiguous()
+        attn_output = self.post(attn_output)
+        return attn_output, attn_weights
+
+    MG.Gemma4AudioAttention.forward = audio_attn_pure
+
+    def audio_relpos_pure(self, hidden_states):
+        import math as _m
+        num_timescales = self.hidden_size // 2
+        inc = _m.log(10000.0) / max(num_timescales - 1, 1)
+        inv = torch.exp(torch.arange(num_timescales, dtype=torch.float64) * -inc)
+        position_ids = torch.arange(self.context_size // 2, -1, -1, dtype=torch.float64)[..., None]
+        scaled_time = position_ids * inv[None, :]
+        pos_embed = torch.cat([torch.sin(scaled_time), torch.cos(scaled_time)], dim=-1)
+        return pos_embed.unsqueeze(0)[0].to(dtype=hidden_states.dtype)
+
+    MG.Gemma4AudioRelPositionalEncoding.forward = audio_relpos_pure
+
     MG.eager_attention_forward = eager_pure
     MGU.eager_attention_forward = eager_pure
     try:
@@ -221,6 +332,37 @@ def build_streamed(snap, cfg, dump_hidden):
                 mod.embed_scale = torch.tensor(
                     cfg.get_text_config().hidden_size_per_layer_input ** 0.5,
                     dtype=torch.float64)
+    for name in ("audio_tower", "embed_audio"):
+        mod = getattr(model.model, name, None)
+        if mod is not None:
+            materialize(mod, f"model.{name}.", weights)
+            if name == "audio_tower":
+                # non-persistent buffers are garbage after to_empty: rebuild the
+                # rel-pos encoding (f32 inv_timescales, as at init) and each
+                # attention's softcap scalar
+                mod.rel_pos_enc = mod.rel_pos_enc.__class__(mod.config)
+                for lyr in mod.layers:
+                    lyr.self_attn.softcap = torch.tensor(
+                        lyr.self_attn.attention_logits_soft_cap, dtype=torch.float64)
+    for name in ("vision_tower", "embed_vision"):
+        mod = getattr(model.model, name, None)
+        if mod is None:
+            continue
+        if cfg.model_type == "gemma4_unified" and name == "embed_vision":
+            # checkpoint names differ (conversion_mapping.py: gemma4_unified renames)
+            mod.to_empty(device="cpu")
+            sd = {}
+            for pname, _ in mod.named_parameters():
+                if pname.startswith("multimodal_embedder."):
+                    full = "model.embed_vision." + pname.replace("multimodal_embedder.", "")
+                else:
+                    full = "model.vision_embedder." + pname
+                assert weights.has(full), f"checkpoint missing {full}"
+                sd[pname] = weights.get(full).to(torch.float64)
+            missing, unexpected = mod.load_state_dict(sd, strict=False)
+            assert not unexpected
+        else:
+            materialize(mod, f"model.{name}.", weights)
     model.lm_head.weight = lm.embed_tokens.weight  # re-tie after materialization
 
     for i, layer in enumerate(lm.layers):
@@ -251,6 +393,13 @@ def main():
     p.add_argument("--pure", action="store_true", help="lift HF's f32 casts to f64")
     p.add_argument("--dump-hidden", action="store_true")
     p.add_argument("--threads", type=int, default=0)
+    p.add_argument("--mtp-assistant", default=None,
+                   help="assistant repo/dir; runs the MTP draft loop after prefill")
+    p.add_argument("--mm-inputs", default=None,
+                   help="dir from prepare_image.py; enables the vision path")
+    p.add_argument("--audio-inputs", default=None,
+                   help="dir with input_features.bin + meta.json; enables audio")
+    p.add_argument("--draft", type=int, default=8)
     a = p.parse_args()
 
     if a.threads:
@@ -282,6 +431,14 @@ def main():
     else:
         model = build_streamed(snap, cfg, a.dump_hidden)
 
+    # HF quirk: Gemma4AudioModel does masked_fill(mask.logical_not(), -1e9), which
+    # expects a BOOLEAN mask; with attn_implementation="eager" the mask creator
+    # returns a float 0/-inf mask and the semantics invert. Pin the audio tower to
+    # sdpa-style (boolean) mask creation — its custom attention forward is unchanged.
+    at = getattr(model.model, "audio_tower", None)
+    if at is not None:
+        at.config._attn_implementation = "sdpa"
+
     lm = model.model.language_model
     es = lm.embed_tokens.embed_scale
     print(f"embed_scale dtype={es.dtype} value={float(es):.17g} "
@@ -292,8 +449,39 @@ def main():
         assert prm.dtype == torch.float64 or prm.is_meta, prm.dtype
 
     input_ids = torch.tensor([ids], dtype=torch.long)
+    mtp = a.mtp_assistant is not None
+    mm_kwargs = {}
+    if a.mm_inputs:
+        mmeta = json.load(open(os.path.join(a.mm_inputs, "meta.json")))
+        assert mmeta["ids"] == ids, "mm-inputs dir was prepared for different ids"
+        n_img = len(mmeta["images"])
+        P = mmeta["images"][0]["n_patches"]
+        pd = mmeta["images"][0]["patch_dim"]
+        pv = np.fromfile(os.path.join(a.mm_inputs, "pixel_values.bin"), dtype=np.float32)
+        pp = np.fromfile(os.path.join(a.mm_inputs, "image_position_ids.bin"), dtype=np.int64)
+        mm_kwargs = dict(
+            pixel_values=torch.tensor(pv.reshape(n_img, P, pd)).to(torch.float64),
+            image_position_ids=torch.tensor(pp.reshape(n_img, P, 2)),
+            mm_token_type_ids=torch.tensor([mmeta["mm_token_type_ids"]], dtype=torch.long),
+        )
+    if a.audio_inputs:
+        ameta = json.load(open(os.path.join(a.audio_inputs, "meta.json")))
+        assert ameta["ids"] == ids, "audio-inputs dir was prepared for different ids"
+        cl = ameta["audios"][0]
+        af = np.fromfile(os.path.join(a.audio_inputs, "input_features.bin"), dtype=np.float32)
+        af = af.reshape(len(ameta["audios"]), cl["frames"], cl["dim"])
+        amask = torch.zeros(len(ameta["audios"]), cl["frames"], dtype=torch.bool)
+        for i, c2 in enumerate(ameta["audios"]):
+            amask[i, :c2["valid_frames"]] = True
+        mm_kwargs["input_features"] = torch.tensor(af).to(torch.float64)
+        mm_kwargs["input_features_mask"] = amask
+        if "mm_token_type_ids" not in mm_kwargs:
+            mm_kwargs["mm_token_type_ids"] = torch.tensor([ameta["mm_token_type_ids"]],
+                                                          dtype=torch.long)
     with torch.inference_mode():
-        out = model(input_ids=input_ids, use_cache=False, output_hidden_states=a.dump_hidden)
+        out = model(input_ids=input_ids, use_cache=False,
+                    output_hidden_states=a.dump_hidden or mtp,
+                    return_shared_kv_states=mtp, **mm_kwargs)
 
     logits = out.logits[0].to(torch.float64).numpy()
     shape = write_f64(os.path.join(a.out, "logits.bin"), logits)
@@ -306,6 +494,43 @@ def main():
         print(f"captured {n_hidden} hidden-state tensors, each {list(hs[0].shape)}", flush=True)
         for i, h in enumerate(hs):
             write_f64(os.path.join(a.out, f"hidden_{i:02d}.bin"), h[0].to(torch.float64).numpy())
+
+    if mtp:
+        # mirror MTPCandidateGenerator.get_candidates (candidate_generator.py ~L1378-1420)
+        asnap = resolve_model(a.mtp_assistant)
+        acfg = AutoConfig.from_pretrained(asnap, local_files_only=True)
+        acfg._attn_implementation = "eager"
+        amodel = model_class(acfg).from_pretrained(
+            asnap, dtype=torch.float64, attn_implementation="eager", local_files_only=True)
+        amodel.eval()
+        skv = out.shared_kv_states
+        T_ = len(ids)
+        skv = {k: (v[0][:, :, :T_, :], v[1][:, :, :T_, :]) for k, v in skv.items()}
+        last_hidden = out.hidden_states[-1][:, -1:, :]
+        emb_module = model.get_input_embeddings()
+        tok = input_ids[:, -1:]
+        pos = torch.tensor([[T_ - 1]], dtype=torch.long)
+        dl, dt = [], []
+        with torch.inference_mode():
+            for _ in range(a.draft):
+                e = emb_module(tok)
+                ie = torch.cat([e, last_hidden], dim=-1)
+                aout = amodel(inputs_embeds=ie, attention_mask=None, position_ids=pos,
+                              shared_kv_states=skv, use_cache=False)
+                tok = aout.logits.argmax(dim=-1)
+                last_hidden = aout.last_hidden_state
+                dl.append(aout.logits)
+                dt.append(int(tok[0, 0]))
+        draft_logits = torch.cat(dl, dim=1)[0].to(torch.float64).numpy()
+        mdir = os.path.join(a.out, "mtp")
+        os.makedirs(mdir, exist_ok=True)
+        write_f64(os.path.join(mdir, "logits.bin"), draft_logits)
+        write_meta_dir = dict(kind="hf_reference_mtp", assistant=os.path.abspath(asnap),
+                              ids=ids, T=a.draft, V=int(draft_logits.shape[-1]),
+                              draft_tokens=dt, pure=a.pure, n_hidden=0)
+        with open(os.path.join(mdir, "meta.json"), "w") as f:
+            json.dump(write_meta_dir, f, indent=1)
+        print("mtp drafted tokens:", dt, flush=True)
 
     top = np.argsort(logits[-1])[::-1][:5]
     print("last-position top5:", [(int(t), round(float(logits[-1, t]), 6)) for t in top])

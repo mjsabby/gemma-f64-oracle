@@ -164,6 +164,16 @@ namespace st
         }
     }
 
+    // element accessor for integer tensors (e.g. masked_embedding.token_ordering)
+    inline int64_t i64_at(const Tensor &t, int64_t idx)
+    {
+        if (t.dtype != DType::I64)
+            throw std::runtime_error(t.name + ": expected I64");
+        int64_t v;
+        std::memcpy(&v, t.data + size_t(idx) * 8, 8);
+        return v;
+    }
+
     class SafeTensors
     {
     public:
